@@ -566,6 +566,49 @@ def animate_template(cutout_png, plan, idx, words, duration, out_path, colors=No
                             plan.get("subline"), badge_for(plan, words, badge), colors, logo_path, duration)
 
 
+def finish_clip(clip_path, plan, words, duration, out_path, colors=None, logo_path=None, badge=None, idx=0):
+    """Task 4b: the customer's own clip (e.g. made in Kling/Wan) -> 720x1280, looped/trimmed to duration,
+    with our headline, subline, badge and logo faded in. Audio (music + voice) is added later by compose()."""
+    from . import templates
+    out_dir = os.path.dirname(out_path)
+    text_png, badge_png, (bx, by) = templates.clip_overlays(
+        out_dir, idx, plan.get("headline"), plan.get("subline"), badge_for(plan, words, badge), colors, logo_path)
+    dur = float(duration)
+    inputs = ["-threads", "2", "-stream_loop", "-1", "-i", clip_path, "-loop", "1", "-i", text_png]
+    f = (f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,fps=25,format=yuv420p[v0];"
+         f"[1:v]format=rgba,fade=t=in:st=0.4:d=0.6:alpha=1[t];[v0][t]overlay=0:0:shortest=0[v1]")
+    last = "[v1]"
+    if badge_png:
+        inputs += ["-loop", "1", "-i", badge_png]
+        f += (f";[2:v]format=rgba,fade=t=in:st=1.2:d=0.35:alpha=1[b];"
+              f"[v1][b]overlay={bx}:{by}[v2]")
+        last = "[v2]"
+    cmd = (["ffmpeg", "-y", "-loglevel", "error"] + inputs +
+           ["-filter_complex", f, "-map", last, "-t", f"{dur:.2f}", "-an", "-c:v", "libx264", "-preset", "veryfast",
+            "-crf", "19", "-pix_fmt", "yuv420p", "-threads", "2", out_path])
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("clip processing took too long (is the clip broken?)")
+    if res.returncode != 0:
+        raise RuntimeError(f"clip processing failed: {res.stderr[-300:]}")
+    return out_path
+
+
+def clip_frame(clip_path, out_jpg):
+    """A still from the clip (for the planner when no product photo was given)."""
+    for pre in (["-ss", "1"], []):
+        try:
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-threads", "2"] + pre +
+                           ["-i", clip_path, "-frames:v", "1", "-q:v", "3", out_jpg],
+                           capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            return False
+        if os.path.exists(out_jpg) and os.path.getsize(out_jpg) > 0:
+            return True
+    return False
+
+
 def animate(image_bytes, motion_prompt, duration, out_path):
     if VIDEO_PROVIDER == "luma":
         return _luma(image_bytes, motion_prompt, duration, out_path)

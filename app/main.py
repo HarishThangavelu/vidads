@@ -68,10 +68,20 @@ def job_dir(job_id):
 
 # ------------------------------------------------------------------ background worker
 
-def run_variant(job, variant_id, plan, photo, mime, logo_path, cutout_png=None, colors=None):
+def run_variant(job, variant_id, plan, photo, mime, logo_path, cutout_png=None, colors=None, clip_path=None):
     d = job_dir(job["id"])
     i = plan["_idx"]
     try:
+        if clip_path:  # Task 4b: the customer's own clip gets our text, badge, logo, music and voice
+            db.run("UPDATE variants SET status='video' WHERE id=?", (variant_id,))
+            raw = pipeline.finish_clip(clip_path, plan, job["words"], job["duration"],
+                                       os.path.join(d, f"raw_{i}.mp4"), colors, logo_path, job.get("badge"), i)
+            db.run("UPDATE variants SET status='compose' WHERE id=?", (variant_id,))
+            voice = pipeline.voiceover(plan.get("voiceover"), job["lang"], os.path.join(d, f"voice_{i}.mp3"))
+            final = pipeline.compose(raw, os.path.join(d, f"ad_{i}.mp4"), None, None, None, voice,
+                                     pipeline.pick_music(), draw_text=False)
+            db.run("UPDATE variants SET video_path=?, status='done' WHERE id=?", (final, variant_id))
+            return
         if cutout_png is not None:  # VIDEO_PROVIDER=template: no scene image, the template is the video
             db.run("UPDATE variants SET status='video' WHERE id=?", (variant_id,))
             raw = pipeline.animate_template(cutout_png, plan, i, job["words"], job["duration"],
@@ -122,6 +132,19 @@ def _job_inputs(job_id):
     return photo, mime, (logo if os.path.exists(logo) else None)
 
 
+CLIP_EXT = ("mp4", "mov", "m4v", "webm")
+MAX_CLIP = 100 * 1024 * 1024
+
+
+def _job_clip(job_id):
+    d = job_dir(job_id)
+    for ext in CLIP_EXT:
+        p = os.path.join(d, f"clip.{ext}")
+        if os.path.exists(p):
+            return p
+    return None
+
+
 def _brand_dir(brand):
     import hashlib
     safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in brand)[:40] or "_"
@@ -143,17 +166,21 @@ def run_job(job_id):
             plans = pipeline.plan_ads(job["words"], photo, mime, job["lang"], NUM_VARIANTS, memory,
                                       product=_kit_info(job.get("kit_id")), badge=job.get("badge"))
         except Exception as e:
-            if pipeline.VIDEO_PROVIDER != "template":
+            if pipeline.VIDEO_PROVIDER != "template" and not _job_clip(job_id):
                 raise
             print(f"[planner fallback] {type(e).__name__}: {str(e)[:200]}", flush=True)
             plans = pipeline.fallback_plans(job["words"], job["lang"], NUM_VARIANTS)
 
-        if pipeline.VIDEO_PROVIDER == "template":
+        if pipeline.VIDEO_PROVIDER == "template" or _job_clip(job_id):
             plans = pipeline.assign_templates(plans, NUM_VARIANTS, f'{job["words"]} {job.get("badge") or ""}')
         db.run("UPDATE jobs SET status='generating' WHERE id=?", (job_id,))
         cutout_png = colors = None
         workers = None
-        if pipeline.VIDEO_PROVIDER == "template":
+        clip_path = _job_clip(job_id)
+        if clip_path:                         # own clip: no cutout needed (saves RAM), variants one by one
+            colors = kit["colors"] or pipeline.CATEGORY_COLORS.get(plans[0].get("category"), [])
+            workers = TEMPLATE_WORKERS
+        elif pipeline.VIDEO_PROVIDER == "template":
             # one cutout per job, shared by all variants (rembg is the RAM-heavy step)
             cutout_png = pipeline.cutout(photo)
             with open(os.path.join(job_dir(job_id), "cutout.png"), "wb") as f:
@@ -170,7 +197,7 @@ def run_job(job_id):
             work.append((vid, plan))
         with ThreadPoolExecutor(max_workers=max(1, workers or len(work))) as pool:
             for vid, plan in work:
-                pool.submit(run_variant, job, vid, plan, photo, mime, logo_path, cutout_png, colors)
+                pool.submit(run_variant, job, vid, plan, photo, mime, logo_path, cutout_png, colors, clip_path)
         db.run("UPDATE jobs SET status='done' WHERE id=?", (job_id,))
     except Exception as e:
         traceback.print_exc()
@@ -196,6 +223,7 @@ async def create_job(
     kit_id: str | None = Form(None),          # product page loaded via /api/brandkit (optional)
     kit_image: str | None = Form(None),       # chosen product image from that page, e.g. "img_0.jpg"
     badge: str | None = Form(None),           # optional price/discount badge, e.g. "-30%"
+    clip: UploadFile | None = File(None),     # Task 4b: own video clip (mp4), used instead of a template
     user=Depends(auth),
 ):
     if db.jobs_today() >= MAX_JOBS_PER_DAY:
@@ -215,8 +243,15 @@ async def create_job(
         with open(kit_file_path(kit_id, kit_image), "rb") as f:
             photo_bytes = f.read()
         mime = "image/png" if kit_image.endswith(".png") else "image/jpeg"
+    elif clip is not None and clip.filename:
+        photo_bytes, mime = None, "image/jpeg"   # a still from the clip is used for the planner
     else:
         raise HTTPException(400, "Upload a product photo or load a product page and pick an image.")
+    clip_ext = None
+    if clip is not None and clip.filename:
+        clip_ext = clip.filename.rsplit(".", 1)[-1].lower() if "." in clip.filename else ""
+        if clip_ext not in CLIP_EXT:
+            raise HTTPException(400, "Video clip must be MP4, MOV or WEBM.")
     if mime == "image/webp":                  # store as PNG so the rest of the pipeline sees jpg/png only
         from PIL import Image
         import io as _io
@@ -244,13 +279,32 @@ async def create_job(
                     (brand, words.strip(), lang if lang in ("de", "en") else "de", 10 if duration >= 10 else 5,
                      kit_id, badge))
     d = job_dir(job_id)
-    with open(os.path.join(d, "product" + (".png" if mime == "image/png" else ".jpg")), "wb") as f:
-        f.write(photo_bytes)
-    logo_path = None
-    if logo is not None and logo.filename:
-        logo_path = os.path.join(d, "logo.png")
-        with open(logo_path, "wb") as f:
-            f.write(await logo.read())
+    try:
+        if clip_ext:
+            clip_path, size = os.path.join(d, f"clip.{clip_ext}"), 0
+            with open(clip_path, "wb") as f:
+                while chunk := await clip.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > MAX_CLIP:
+                        raise HTTPException(400, "Video clip too large (max 100 MB).")
+                    f.write(chunk)
+            if not pipeline.clip_frame(clip_path, os.path.join(d, "clip_frame.jpg")):
+                raise HTTPException(400, "Could not read that video clip.")
+            if photo_bytes is None:
+                os.replace(os.path.join(d, "clip_frame.jpg"), os.path.join(d, "product.jpg"))
+        if photo_bytes is not None:
+            with open(os.path.join(d, "product" + (".png" if mime == "image/png" else ".jpg")), "wb") as f:
+                f.write(photo_bytes)
+        logo_path = None
+        if logo is not None and logo.filename:
+            logo_path = os.path.join(d, "logo.png")
+            with open(logo_path, "wb") as f:
+                f.write(await logo.read())
+    except Exception as e:                    # never leave a half-created job 'queued'
+        shutil.rmtree(d, ignore_errors=True)
+        msg = e.detail if isinstance(e, HTTPException) else f"upload failed: {type(e).__name__}"
+        db.run("UPDATE jobs SET status='error', error=? WHERE id=?", (str(msg)[:200], job_id))
+        raise
 
     JOB_QUEUE.put(job_id)          # status stays 'queued' until the single worker picks it up
     return {"job_id": job_id}

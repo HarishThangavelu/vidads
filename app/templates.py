@@ -554,3 +554,54 @@ def render(template, cutout_png, out_path, headline="", subline="", badge="", co
         proc.wait()
         raise
     return out_path
+
+
+# ------------------------------------------------------------------ overlays for an uploaded clip (Task 4b)
+
+def clip_overlays(out_dir, idx, headline="", subline="", badge="", colors=None, logo_path=None):
+    """Transparent 720x1280 PNGs to lay over a customer's own clip: text (+ logo) and an optional badge.
+
+    Returns (text_png_path, badge_png_path_or_None, badge_xy).
+    """
+    cols = _palette(colors, ["#d62828", "#f7b801"])
+    h0, l0, s0 = _hls(cols[0])
+    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    # dark gradient behind the text so it reads on any footage
+    shade = Image.new("RGBA", (W, 560), (0, 0, 0, 0))
+    shade.putalpha(ImageOps.invert(Image.linear_gradient("L").resize((W, 560))).point(lambda v: int(v * 0.62)))
+    layer.alpha_composite(shade, (0, 0))
+    head = _text_layer(headline, FONT_BLACK, W - 100, 210, 84, 40, 3, (255, 255, 255, 255), shadow=(0, 0, 0, 200))
+    sub = _text_layer(subline, FONT_MEDIUM, W - 140, 110, 40, 24, 2, (255, 255, 255, 235), shadow=(0, 0, 0, 200))
+    y = TEXT_TOP - 10
+    if head:
+        layer.alpha_composite(head, ((W - head.width) // 2, y))
+        y += head.height - 20
+    if sub:
+        layer.alpha_composite(sub, ((W - sub.width) // 2, y))
+    logo = _logo_layer(logo_path)
+    if logo:
+        layer.alpha_composite(logo, ((W - logo.width) // 2, H - logo.height - 34))
+    text_path = os.path.join(out_dir, f"overlay_{idx}.png")
+    layer.save(text_path, "PNG")
+
+    badge_path, xy = None, (0, 0)
+    if badge:
+        reddish = h0 < 0.05 or h0 > 0.92
+        accent = (255, 205, 40) if reddish else (225, 32, 48)
+        accent_text = (40, 20, 10) if reddish else (255, 255, 255)
+        D = 200
+        b = Image.new("RGBA", (D + 40, D + 40), (0, 0, 0, 0))
+        bs = Image.new("L", b.size, 0)
+        ImageDraw.Draw(bs).ellipse((24, 28, 24 + D, 28 + D), fill=140)
+        b.putalpha(bs.filter(ImageFilter.GaussianBlur(9)))
+        bd = ImageDraw.Draw(b)
+        bd.ellipse((20, 20, 20 + D, 20 + D), fill=accent + (255,), outline=(255, 255, 255, 255), width=6)
+        f, lines, lh = _fit(badge, FONT_BLACK, D - 50, D - 70, 74, 26, 2)
+        total = lh * len(lines)
+        for i, l in enumerate(lines):
+            bd.text((20 + D / 2, 20 + D / 2 - total / 2 + i * lh + lh / 2), l, font=f, fill=accent_text, anchor="mm")
+        b = b.rotate(-12, resample=Image.BICUBIC, expand=True)
+        badge_path = os.path.join(out_dir, f"badge_{idx}.png")
+        b.save(badge_path, "PNG")
+        xy = (W - b.width - 20, PROD_TOP - 10)
+    return text_path, badge_path, xy
