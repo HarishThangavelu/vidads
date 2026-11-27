@@ -1,6 +1,7 @@
 """AdGen web app: upload photo + 3-4 words, get finished vertical video ads."""
 import json
 import os
+import queue
 import secrets
 import threading
 import traceback
@@ -31,9 +32,30 @@ def auth(creds: HTTPBasicCredentials = Depends(security)):
     return creds.username
 
 
+TEMPLATE_WORKERS = int(os.environ.get("TEMPLATE_WORKERS", "1"))  # template variants rendered at once (RAM!)
+JOB_QUEUE: "queue.Queue[int]" = queue.Queue()                    # ONE worker: max 1 job running server-wide
+
+
+def _job_worker():
+    while True:
+        job_id = JOB_QUEUE.get()
+        try:
+            run_job(job_id)
+        except Exception:
+            traceback.print_exc()
+        finally:
+            JOB_QUEUE.task_done()
+
+
 @app.on_event("startup")
 def startup():
     db.init()
+    # jobs cut off by a restart can't resume mid-way; waiting jobs are picked up again in order
+    db.run("UPDATE jobs SET status='error', error='Interrupted by a server restart, please start again' "
+           "WHERE status IN ('planning', 'generating')")
+    for row in db.q("SELECT id FROM jobs WHERE status='queued' ORDER BY id"):
+        JOB_QUEUE.put(row["id"])
+    threading.Thread(target=_job_worker, daemon=True, name="job-worker").start()
 
 
 def job_dir(job_id):
@@ -44,10 +66,20 @@ def job_dir(job_id):
 
 # ------------------------------------------------------------------ background worker
 
-def run_variant(job, variant_id, plan, photo, mime, logo_path):
+def run_variant(job, variant_id, plan, photo, mime, logo_path, cutout_png=None, colors=None):
     d = job_dir(job["id"])
     i = plan["_idx"]
     try:
+        if cutout_png is not None:  # VIDEO_PROVIDER=template: no scene image, the template is the video
+            db.run("UPDATE variants SET status='video' WHERE id=?", (variant_id,))
+            raw = pipeline.animate_template(cutout_png, plan, i, job["words"], job["duration"],
+                                            os.path.join(d, f"raw_{i}.mp4"), colors, logo_path)
+            db.run("UPDATE variants SET status='compose' WHERE id=?", (variant_id,))
+            voice = pipeline.voiceover(plan.get("voiceover"), job["lang"], os.path.join(d, f"voice_{i}.mp3"))
+            final = pipeline.compose(raw, os.path.join(d, f"ad_{i}.mp4"), None, None, None, voice,
+                                     pipeline.pick_music(), draw_text=False)  # text + logo already drawn
+            db.run("UPDATE variants SET video_path=?, status='done' WHERE id=?", (final, variant_id))
+            return
         db.run("UPDATE variants SET status='image' WHERE id=?", (variant_id,))
         try:
             img = pipeline.make_scene(photo, mime, plan)
@@ -71,23 +103,52 @@ def run_variant(job, variant_id, plan, photo, mime, logo_path):
         db.run("UPDATE variants SET status='error', error=? WHERE id=?", (str(e)[:500], variant_id))
 
 
-def run_job(job_id, photo, mime, logo_path):
+def _job_inputs(job_id):
+    """Photo + logo are stored in the job folder, so a queued job only needs its id."""
+    d = job_dir(job_id)
+    mime, photo = "image/jpeg", None
+    for name, m in (("product.jpg", "image/jpeg"), ("product.png", "image/png")):
+        p = os.path.join(d, name)
+        if os.path.exists(p):
+            with open(p, "rb") as f:
+                photo, mime = f.read(), m
+            break
+    if photo is None:
+        raise RuntimeError("Product photo missing")
+    logo = os.path.join(d, "logo.png")
+    return photo, mime, (logo if os.path.exists(logo) else None)
+
+
+def run_job(job_id):
     job = db.q("SELECT * FROM jobs WHERE id=?", (job_id,))[0]
     try:
+        photo, mime, logo_path = _job_inputs(job_id)
         db.run("UPDATE jobs SET status='planning' WHERE id=?", (job_id,))
         memory = db.brand_memory(job["brand"])
         plans = pipeline.plan_ads(job["words"], photo, mime, job["lang"], NUM_VARIANTS, memory)
 
+        if pipeline.VIDEO_PROVIDER == "template":
+            plans = pipeline.assign_templates(plans, NUM_VARIANTS)
         db.run("UPDATE jobs SET status='generating' WHERE id=?", (job_id,))
+        cutout_png = colors = None
+        workers = None
+        if pipeline.VIDEO_PROVIDER == "template":
+            # one cutout per job, shared by all variants (rembg is the RAM-heavy step)
+            cutout_png = pipeline.cutout(photo)
+            with open(os.path.join(job_dir(job_id), "cutout.png"), "wb") as f:
+                f.write(cutout_png)
+            from . import templates
+            colors = templates.colors_from_image(cutout_png)   # replaced by brand-kit colours in Task 3
+            workers = TEMPLATE_WORKERS
         work = []
         for i, plan in enumerate(plans):
             plan["_idx"] = i
             vid = db.run("INSERT INTO variants(job_id, brand, idx, plan_json) VALUES(?,?,?,?)",
                          (job_id, job["brand"], i, json.dumps(plan, ensure_ascii=False)))
             work.append((vid, plan))
-        with ThreadPoolExecutor(max_workers=len(work)) as pool:
+        with ThreadPoolExecutor(max_workers=max(1, workers or len(work))) as pool:
             for vid, plan in work:
-                pool.submit(run_variant, job, vid, plan, photo, mime, logo_path)
+                pool.submit(run_variant, job, vid, plan, photo, mime, logo_path, cutout_png, colors)
         db.run("UPDATE jobs SET status='done' WHERE id=?", (job_id,))
     except Exception as e:
         traceback.print_exc()
@@ -135,7 +196,7 @@ async def create_job(
         with open(logo_path, "wb") as f:
             f.write(await logo.read())
 
-    threading.Thread(target=run_job, args=(job_id, photo_bytes, mime, logo_path), daemon=True).start()
+    JOB_QUEUE.put(job_id)          # status stays 'queued' until the single worker picks it up
     return {"job_id": job_id}
 
 
@@ -151,7 +212,11 @@ def get_job(job_id: int, user=Depends(auth)):
         v.update(style=p.get("style"), headline=p.get("headline"), subline=p.get("subline"),
                  voiceover=p.get("voiceover"))
         v["video_url"] = f"/api/variants/{v['id']}/video" if v.pop("video_path") else None
-    return {**rows[0], "variants": variants}
+    ahead = 0
+    if rows[0]["status"] == "queued":
+        ahead = db.q("SELECT COUNT(*) AS n FROM jobs WHERE id < ? AND status IN "
+                     "('queued', 'planning', 'generating')", (job_id,))[0]["n"]
+    return {**rows[0], "variants": variants, "jobs_ahead": ahead}
 
 
 class Rating(BaseModel):

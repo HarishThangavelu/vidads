@@ -9,6 +9,7 @@ Every step has providers you switch in .env:
   LLM_PROVIDER    bedrock (AWS credits) | anthropic (API key)
   IMAGE_PROVIDER  nova (AWS credits)    | gemini (Nano Banana key) | none (free: product on blurred backdrop)
   VIDEO_PROVIDER  zoom (free, on server)| luma (AWS credits, ~$3.75/video) | fal (Kling, API key)
+                  | template (free, on server: product cutout + motion-design template, skips make_scene)
 """
 import base64
 import io
@@ -66,7 +67,10 @@ Rules:
 - Avoid anything resembling the disliked ads.
 
 Answer with JSON only, no prose: {"variants": [{"style": "...", "product_label": "...", "scene_prompt": "...",
-"motion_prompt": "...", "headline": "...", "subline": "...", "voiceover": "..."}]}
+"motion_prompt": "...", "headline": "...", "subline": "...", "voiceover": "...", "badge": "..."}]}
+
+badge: a price or discount ONLY if the customer's words contain one (e.g. "-30%", "19,99 €"), copied exactly;
+otherwise "". Never invent prices or discounts.
 
 product_label: 2-5 words naming the physical product as seen, e.g. "white supplement jar", "green tea box".
 scene_prompt: max 600 characters, describes ONLY the surroundings around the unchanged product, e.g.
@@ -87,6 +91,13 @@ def plan_ads(words, photo_bytes, photo_mime, lang, n, memory, _retry=True):
         f"Ads they LIKED recently (newest first): {json.dumps(memory.get('liked', []), ensure_ascii=False)}\n"
         f"Ads they DISLIKED recently: {json.dumps(memory.get('disliked', []), ensure_ascii=False)}\n"
     )
+    if VIDEO_PROVIDER == "template":
+        looks = {"premium": "dark, elegant premium look", "sale": "bold, loud sale/offer look",
+                 "natural": "light, warm, calm natural look"}
+        user_text += ("The videos use fixed motion-design looks, in this order: "
+                      + "; ".join(f"variant {i + 1} = {looks[template_for(i)]}" for i in range(n))
+                      + f". Return exactly {n} variants. Add \"template\": \"premium\" | \"sale\" | \"natural\" "
+                      "to each variant (one of each). Write headline, subline and voiceover to fit each look.\n")
     if LLM_PROVIDER == "anthropic":
         import anthropic
         msg = anthropic.Anthropic().messages.create(
@@ -343,6 +354,69 @@ def _fal(image_bytes, motion_prompt, duration, out_path):
     return out_path
 
 
+TEMPLATE_ORDER = ("premium", "sale", "natural")
+
+
+def template_for(idx, plan=None):
+    """Variant index -> template name (0 premium, 1 sale, 2 natural), unless the plan names a valid one."""
+    t = (plan or {}).get("template")
+    return t if t in TEMPLATE_ORDER else TEMPLATE_ORDER[idx % len(TEMPLATE_ORDER)]
+
+
+_LOOK_WORDS = {"premium": ("premium", "elegant", "dark", "luxur"), "sale": ("sale", "offer", "bold", "loud"),
+               "natural": ("natural", "natur", "calm", "warm", "light")}
+
+
+def assign_templates(plans, n):
+    """Template mode: give every plan a distinct template and make sure there are n plans.
+
+    LLMs sometimes return fewer variants or skip a look; we match each plan to the look it was written for
+    (its "template" field or keywords in "style"), then fill missing looks by reusing a plan's text.
+    """
+    looks = list(TEMPLATE_ORDER)
+    for p in plans:
+        t = p.get("template") if p.get("template") in looks else None
+        if not t:
+            style = (p.get("style") or "").lower()
+            t = next((k for k, kws in _LOOK_WORDS.items() if any(w in style for w in kws)), None)
+        p["template"] = t
+    used, out = set(), []
+    for p in plans:                                   # keep plans whose look is known and not taken yet
+        if p["template"] and p["template"] not in used:
+            used.add(p["template"])
+            out.append(p)
+    rest = [p for p in plans if p not in out]
+    for t in looks:                                   # fill the remaining looks
+        if len(out) >= n:
+            break
+        if t in used:
+            continue
+        src = rest.pop(0) if rest else dict(out[-1] if out else plans[0])
+        src = dict(src, template=t)
+        used.add(t)
+        out.append(src)
+    out.sort(key=lambda p: looks.index(p["template"]))
+    for p in out:
+        p["style"] = p["template"].capitalize()
+    return out[:n]
+
+
+def badge_for(plan, words):
+    """Price/discount text for the badge: the planner's badge, else a '-30%' / '30 %' found in the words."""
+    b = (plan.get("badge") or "").strip()
+    if not b:
+        m = re.search(r"-?\d{1,3}\s?%", words or "")
+        b = m.group(0).replace(" ", "") if m else ""
+    return b[:14]
+
+
+def animate_template(cutout_png, plan, idx, words, duration, out_path, colors=None, logo_path=None):
+    """VIDEO_PROVIDER=template: the finished motion-design video, text and logo already drawn."""
+    from . import templates
+    return templates.render(template_for(idx, plan), cutout_png, out_path, plan.get("headline"),
+                            plan.get("subline"), badge_for(plan, words), colors, logo_path, duration)
+
+
 def animate(image_bytes, motion_prompt, duration, out_path):
     if VIDEO_PROVIDER == "luma":
         return _luma(image_bytes, motion_prompt, duration, out_path)
@@ -384,8 +458,12 @@ def _probe_duration(path):
         return 5.0
 
 
-def compose(video_in, out_path, headline, subline, logo_path=None, voice_path=None, music_path=None):
-    """Text is drawn by ffmpeg, never by the AI, so it is always spelled correctly."""
+def compose(video_in, out_path, headline, subline, logo_path=None, voice_path=None, music_path=None,
+            draw_text=True):
+    """Text is drawn by ffmpeg, never by the AI, so it is always spelled correctly.
+
+    draw_text=False is for template videos, which already contain their text (and logo, if given).
+    """
     dur = _probe_duration(video_in)
     tmp = tempfile.mkdtemp()
     head_file = os.path.join(tmp, "head.txt")
@@ -402,6 +480,8 @@ def compose(video_in, out_path, headline, subline, logo_path=None, voice_path=No
          f"line_spacing=10:x=(w-text_w)/2:y=130:alpha='{fade}':shadowcolor=black@0.6:shadowx=3:shadowy=3,"
          f"drawtext=fontfile={FONT}:expansion=none:textfile={sub_file}:fontcolor=white:fontsize=38:"
          f"x=(w-text_w)/2:y=330:alpha='{fade}'[v0]")
+    if not draw_text:
+        v = f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1[v0]"
 
     inputs = ["-i", video_in]
     filters = [v]

@@ -84,6 +84,7 @@ $('#f').addEventListener('submit', async e => {
 async function poll(id) {
   const r = await fetch('/api/jobs/' + id); const job = await r.json();
   $('#status').textContent = job.status === 'error' ? 'Error: ' + job.error : STATUS[job.status] || job.status;
+  if (job.status === 'queued' && job.jobs_ahead) $('#status').textContent = `Waiting… ${job.jobs_ahead} job(s) ahead of yours.`;
   render(job.variants);
   const busy = job.status !== 'error' && (job.status !== 'done' || job.variants.some(v => !['done','error'].includes(v.status)));
   if (busy) setTimeout(() => poll(id), 4000); else { $('#go').disabled = false;
