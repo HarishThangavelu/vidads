@@ -4,6 +4,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg fonts-de
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
+# bake the background-removal model into the image so the first request isn't slow
+ENV U2NET_HOME=/opt/u2net
+RUN python -c "from rembg import new_session; new_session('u2net')"
 COPY app ./app
 COPY music ./music
 ENV DATA_DIR=/data MUSIC_DIR=/app/music

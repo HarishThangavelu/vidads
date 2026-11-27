@@ -77,7 +77,7 @@ flickers gently, leaves move slightly. The product stays completely still and un
 """
 
 
-def plan_ads(words, photo_bytes, photo_mime, lang, n, memory):
+def plan_ads(words, photo_bytes, photo_mime, lang, n, memory, _retry=True):
     language = {"de": "German", "en": "English"}.get(lang, "German")
     user_text = (
         f"Words from the customer: {words!r}\n"
@@ -130,13 +130,80 @@ def plan_ads(words, photo_bytes, photo_mime, lang, n, memory):
     match = re.search(r"\{.*\}", text, re.S)
     if not match:
         raise RuntimeError(f"Planner returned no JSON: {text[:300]}")
-    variants = json.loads(match.group(0))["variants"][:n]
+    raw = match.group(0)
+    try:
+        variants = json.loads(raw)["variants"][:n]
+    except (json.JSONDecodeError, KeyError, TypeError) as e:
+        try:  # LLMs sometimes emit trailing commas; repair that once
+            variants = json.loads(re.sub(r",\s*([}\]])", r"\1", raw))["variants"][:n]
+        except (json.JSONDecodeError, KeyError, TypeError):
+            if _retry:
+                print(f"plan_ads: bad JSON ({e}), asking the LLM again", flush=True)
+                return plan_ads(words, photo_bytes, photo_mime, lang, n, memory, _retry=False)
+            raise RuntimeError(f"Planner returned invalid JSON: {e}") from e
     if not variants:
         raise RuntimeError("Planner returned zero variants")
     return variants
 
 
 # ================================================================ Step 2: scene image
+
+_REMBG_SESSION = None
+
+
+def _rembg_session():
+    """One global rembg session (the u2net model is ~170 MB in RAM, so load it once, lazily)."""
+    global _REMBG_SESSION
+    if _REMBG_SESSION is None:
+        from rembg import new_session
+        _REMBG_SESSION = new_session("u2net")
+    return _REMBG_SESSION
+
+
+def _rounded(img, radius_frac=0.06):
+    """Fallback 'cutout': the original photo with rounded corners (RGBA)."""
+    from PIL import Image, ImageDraw
+    img = img.convert("RGBA")
+    mask = Image.new("L", img.size, 0)
+    r = int(min(img.size) * radius_frac)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, img.width - 1, img.height - 1), radius=r, fill=255)
+    img.putalpha(mask)
+    return img
+
+
+def cutout(photo_bytes):
+    """Remove the background from a product photo -> RGBA PNG bytes, cropped to the product.
+
+    Falls back to the original photo with rounded corners if rembg fails or the mask is (almost) empty.
+    """
+    from PIL import Image
+    src = Image.open(io.BytesIO(photo_bytes))
+    src.load()
+    src = src.convert("RGB")
+    if max(src.size) > 1600:                          # keep memory/CPU low on the 2 GB box
+        src.thumbnail((1600, 1600), Image.LANCZOS)
+    result = None
+    try:
+        from rembg import remove
+        cut = remove(src, session=_rembg_session(), post_process_mask=True).convert("RGBA")
+        alpha = cut.getchannel("A")
+        solid = alpha.point(lambda a: 255 if a > 24 else 0)
+        bbox = solid.getbbox()
+        coverage = sum(solid.histogram()[255:]) / float(alpha.width * alpha.height)
+        if bbox and coverage > 0.02:
+            l, t, r, b = bbox
+            pad = int(0.01 * max(cut.size))
+            result = cut.crop((max(0, l - pad), max(0, t - pad), min(cut.width, r + pad), min(cut.height, b + pad)))
+        else:
+            print(f"cutout: mask almost empty (coverage {coverage:.3f}), using rounded photo", flush=True)
+    except Exception as e:
+        print(f"cutout failed ({e!r}), using rounded photo", flush=True)
+    if result is None:
+        result = _rounded(src)
+    out = io.BytesIO()
+    result.save(out, "PNG")
+    return out.getvalue()
+
 
 def _canvas(photo_bytes, blurred_backdrop):
     """Put the product photo on a 720x1280 canvas: centred, lower-middle, top third free for the headline."""

@@ -7,3 +7,5 @@ google-genai>=1.30
 fal-client>=0.5
 boto3>=1.35
 pillow>=10
+rembg[cpu]>=2.0.50
+onnxruntime>=1.17
