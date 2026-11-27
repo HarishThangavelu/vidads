@@ -1,0 +1,100 @@
+"""Tiny SQLite layer: brands, jobs, variants and their ratings (the "memory")."""
+import json
+import os
+import sqlite3
+import threading
+from contextlib import contextmanager
+
+DATA_DIR = os.environ.get("DATA_DIR", "/data")
+DB_PATH = os.path.join(DATA_DIR, "adgen.db")
+_lock = threading.Lock()
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    brand TEXT NOT NULL,
+    words TEXT NOT NULL,
+    lang TEXT NOT NULL,
+    duration INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued',   -- queued | planning | generating | done | error
+    error TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS variants (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id INTEGER NOT NULL,
+    brand TEXT NOT NULL,
+    idx INTEGER NOT NULL,
+    plan_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued',   -- queued | image | video | compose | done | error
+    error TEXT,
+    image_path TEXT,
+    video_path TEXT,
+    rating INTEGER NOT NULL DEFAULT 0,       -- -1 dislike, 0 none, 1 like
+    downloaded INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS brands (
+    name TEXT PRIMARY KEY,
+    notes TEXT NOT NULL DEFAULT ''           -- free-text profile, e.g. "always calm, gold, logo bottom right"
+);
+"""
+
+
+def init():
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with conn() as c:
+        c.executescript(SCHEMA)
+
+
+@contextmanager
+def conn():
+    with _lock:
+        c = sqlite3.connect(DB_PATH)
+        c.row_factory = sqlite3.Row
+        try:
+            yield c
+            c.commit()
+        finally:
+            c.close()
+
+
+def q(sql, args=()):
+    with conn() as c:
+        return [dict(r) for r in c.execute(sql, args).fetchall()]
+
+
+def run(sql, args=()):
+    with conn() as c:
+        cur = c.execute(sql, args)
+        return cur.lastrowid
+
+
+def jobs_today():
+    return q("SELECT COUNT(*) AS n FROM jobs WHERE date(created_at) = date('now')")[0]["n"]
+
+
+def brand_notes(brand):
+    rows = q("SELECT notes FROM brands WHERE name = ?", (brand,))
+    return rows[0]["notes"] if rows else ""
+
+
+def set_brand_notes(brand, notes):
+    run("INSERT INTO brands(name, notes) VALUES(?, ?) "
+        "ON CONFLICT(name) DO UPDATE SET notes = excluded.notes", (brand, notes))
+
+
+def brand_memory(brand):
+    """What this brand liked and disliked recently. Newer feedback first, so it weighs more."""
+    def plans(rows):
+        out = []
+        for r in rows:
+            p = json.loads(r["plan_json"])
+            out.append({k: p.get(k) for k in ("style", "scene_prompt", "motion_prompt", "headline")})
+        return out
+
+    liked = q("SELECT plan_json FROM variants WHERE brand = ? AND (rating = 1 OR downloaded = 1) "
+              "ORDER BY id DESC LIMIT 5", (brand,))
+    disliked = q("SELECT plan_json FROM variants WHERE brand = ? AND rating = -1 "
+                 "ORDER BY id DESC LIMIT 3", (brand,))
+    return {"notes": brand_notes(brand), "liked": plans(liked), "disliked": plans(disliked)}

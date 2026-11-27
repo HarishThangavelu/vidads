@@ -1,0 +1,9 @@
+fastapi==0.115.*
+uvicorn[standard]==0.32.*
+python-multipart==0.0.*
+httpx==0.27.*
+anthropic[bedrock]>=0.40
+google-genai>=1.30
+fal-client>=0.5
+boto3>=1.35
+pillow>=10

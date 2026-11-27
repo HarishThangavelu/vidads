@@ -1,0 +1,375 @@
+"""The ad pipeline: 3-4 words + product photo -> plan -> scene image -> video -> finished ad.
+
+Step 1  plan_ads()    an LLM reads the photo + words + brand memory and writes N ad plans
+Step 2  make_scene()  the REAL product is placed into the planned scene (9:16)
+Step 3  animate()     the scene becomes a short video
+Step 4  compose()     ffmpeg adds perfect text, logo, music and a Polly voiceover
+
+Every step has providers you switch in .env:
+  LLM_PROVIDER    bedrock (AWS credits) | anthropic (API key)
+  IMAGE_PROVIDER  nova (AWS credits)    | gemini (Nano Banana key) | none (free: product on blurred backdrop)
+  VIDEO_PROVIDER  zoom (free, on server)| luma (AWS credits, ~$3.75/video) | fal (Kling, API key)
+"""
+import base64
+import io
+import json
+import os
+import random
+import re
+import subprocess
+import tempfile
+import textwrap
+import time
+
+import httpx
+
+LLM_PROVIDER = os.environ.get("LLM_PROVIDER", "bedrock")
+LLM_MODEL = os.environ.get("LLM_MODEL", "us.amazon.nova-lite-v1:0")
+IMAGE_PROVIDER = os.environ.get("IMAGE_PROVIDER", "nova")
+IMAGE_MODEL = os.environ.get("IMAGE_MODEL", "gemini-3.1-flash-image")   # only for IMAGE_PROVIDER=gemini
+VIDEO_PROVIDER = os.environ.get("VIDEO_PROVIDER", "zoom")
+VIDEO_MODEL = os.environ.get("VIDEO_MODEL", "fal-ai/kling-video/v2.5-turbo/pro/image-to-video")  # fal only
+
+AWS_REGION = os.environ.get("AWS_REGION", "eu-central-1")               # Polly
+BEDROCK_REGION = os.environ.get("BEDROCK_REGION", "us-east-1")          # LLM + Nova Canvas
+LUMA_REGION = os.environ.get("LUMA_REGION", "us-west-2")                # Luma Ray2 lives in Oregon
+LUMA_S3_BUCKET = os.environ.get("LUMA_S3_BUCKET", "")                   # bucket in LUMA_REGION
+LUMA_RESOLUTION = os.environ.get("LUMA_RESOLUTION", "540p")
+
+MUSIC_DIR = os.environ.get("MUSIC_DIR", "/app/music")
+FONT = os.environ.get("FONT", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
+W, H = 720, 1280
+POLLY_VOICES = {"de": "Vicki", "en": "Joanna"}   # neural voices
+
+
+def _boto(service, region):
+    import boto3
+    return boto3.client(service, region_name=region)
+
+
+# ================================================================ Step 1: plan
+
+PLAN_SYSTEM = """You are the creative director of a small ad studio. A busy small business gives you
+a photo of their product and 3-4 words. You turn that into short vertical (9:16) social-media video ads.
+
+Rules:
+- The product in the photo must stay EXACTLY as it is: same package, label, colours, text. Never redesign it.
+- Keep the product still and centred; put the motion in the surroundings (light, mist, leaves, particles,
+  slow camera push-in). Moving products get distorted labels.
+- Never ask the image or video model to write text. All text is added later by us.
+- scene_prompt, motion_prompt and product_label are ALWAYS in English (the image/video models only read English).
+- headline: max 4 words, punchy, in the requested language. subline: max 6 words, requested language.
+- voiceover: one short sentence (max 12 words), requested language, natural, no hype words like "revolutionary".
+- If the brand has liked earlier ads, make all variants but the LAST one close to those styles, and make the
+  LAST variant deliberately different (new mood/setting) so we learn if their taste changes.
+  If there is no history, make every variant a clearly different style.
+- Avoid anything resembling the disliked ads.
+
+Answer with JSON only, no prose: {"variants": [{"style": "...", "product_label": "...", "scene_prompt": "...",
+"motion_prompt": "...", "headline": "...", "subline": "...", "voiceover": "..."}]}
+
+product_label: 2-5 words naming the physical product as seen, e.g. "white supplement jar", "green tea box".
+scene_prompt: max 600 characters, describes ONLY the surroundings around the unchanged product, e.g.
+"dark walnut table, dried ashwagandha roots and green leaves around, soft golden morning light, light mist,
+premium natural mood, shallow depth of field, empty calm space in the upper third".
+motion_prompt: max 300 characters, what moves, e.g. "slow camera push-in, soft mist drifting, golden light
+flickers gently, leaves move slightly. The product stays completely still and unchanged."
+"""
+
+
+def plan_ads(words, photo_bytes, photo_mime, lang, n, memory):
+    language = {"de": "German", "en": "English"}.get(lang, "German")
+    user_text = (
+        f"Words from the customer: {words!r}\n"
+        f"Language for headline, subline and voiceover: {language}\n"
+        f"Number of variants: {n}\n"
+        f"Brand notes: {memory.get('notes') or '(none)'}\n"
+        f"Ads they LIKED recently (newest first): {json.dumps(memory.get('liked', []), ensure_ascii=False)}\n"
+        f"Ads they DISLIKED recently: {json.dumps(memory.get('disliked', []), ensure_ascii=False)}\n"
+    )
+    if LLM_PROVIDER == "anthropic":
+        import anthropic
+        msg = anthropic.Anthropic().messages.create(
+            model=LLM_MODEL, max_tokens=3000, system=PLAN_SYSTEM,
+            messages=[{"role": "user", "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": photo_mime,
+                                             "data": base64.b64encode(photo_bytes).decode()}},
+                {"type": "text", "text": user_text}]}])
+        text = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
+    elif LLM_PROVIDER == "gemini":  # Google AI Studio key, has a free tier
+
+        from google import genai
+
+        from google.genai import types
+
+        client = genai.Client(api_key=os.environ["GEMINI_API_KEY"], http_options=types.HttpOptions(api_version="v1beta"))  # keep a reference, or it closes mid-request
+        resp = client.models.generate_content(
+
+            model=LLM_MODEL,
+
+            contents=[types.Part.from_bytes(data=photo_bytes, mime_type=photo_mime), user_text],
+
+            config=types.GenerateContentConfig(system_instruction=PLAN_SYSTEM, temperature=0.8,
+
+                                               response_mime_type="application/json"))
+
+        text = resp.text or ""
+
+    else:  # bedrock Converse API: works with Amazon Nova, Claude and other Bedrock models
+        fmt = {"image/png": "png", "image/webp": "webp"}.get(photo_mime, "jpeg")
+        resp = _boto("bedrock-runtime", BEDROCK_REGION).converse(
+            modelId=LLM_MODEL,
+            system=[{"text": PLAN_SYSTEM}],
+            messages=[{"role": "user", "content": [
+                {"image": {"format": fmt, "source": {"bytes": photo_bytes}}},
+                {"text": user_text}]}],
+            inferenceConfig={"maxTokens": 3000, "temperature": 0.8},
+        )
+        text = "".join(c.get("text", "") for c in resp["output"]["message"]["content"])
+
+    match = re.search(r"\{.*\}", text, re.S)
+    if not match:
+        raise RuntimeError(f"Planner returned no JSON: {text[:300]}")
+    variants = json.loads(match.group(0))["variants"][:n]
+    if not variants:
+        raise RuntimeError("Planner returned zero variants")
+    return variants
+
+
+# ================================================================ Step 2: scene image
+
+def _canvas(photo_bytes, blurred_backdrop):
+    """Put the product photo on a 720x1280 canvas: centred, lower-middle, top third free for the headline."""
+    from PIL import Image, ImageFilter
+    prod = Image.open(io.BytesIO(photo_bytes)).convert("RGB")
+    if blurred_backdrop:
+        bg = prod.copy()
+        scale = max(W / bg.width, H / bg.height)
+        bg = bg.resize((int(bg.width * scale) + 1, int(bg.height * scale) + 1))
+        left, top = (bg.width - W) // 2, (bg.height - H) // 2
+        bg = bg.crop((left, top, left + W, top + H)).filter(ImageFilter.GaussianBlur(40))
+    else:
+        bg = Image.new("RGB", (W, H), (235, 235, 235))
+    box_w, box_h = int(W * 0.72), int(H * 0.48)
+    scale = min(box_w / prod.width, box_h / prod.height)
+    p = prod.resize((max(1, int(prod.width * scale)), max(1, int(prod.height * scale))), Image.LANCZOS)
+    bg.paste(p, ((W - p.width) // 2, int(H * 0.40) + (box_h - p.height) // 2))
+    out = io.BytesIO()
+    bg.save(out, "PNG")
+    return out.getvalue()
+
+
+def make_scene(photo_bytes, photo_mime, plan):
+    if IMAGE_PROVIDER == "none":
+        return _canvas(photo_bytes, blurred_backdrop=True)
+
+    if IMAGE_PROVIDER == "nova":
+        # Nova Canvas OUTPAINTING: keeps the masked product pixel-exact, paints a new scene around it.
+        body = {
+            "taskType": "OUTPAINTING",
+            "outPaintingParams": {
+                "image": base64.b64encode(_canvas(photo_bytes, blurred_backdrop=False)).decode(),
+                "text": plan["scene_prompt"][:1000],
+                "negativeText": "text, letters, words, watermark, logo, extra products, people, hands",
+                "maskPrompt": plan.get("product_label") or "the product",
+                "outPaintingMode": "PRECISE",
+            },
+            "imageGenerationConfig": {"numberOfImages": 1, "quality": "standard", "cfgScale": 7.0},
+        }
+        resp = _boto("bedrock-runtime", BEDROCK_REGION).invoke_model(
+            modelId=os.environ.get("NOVA_CANVAS_MODEL", "amazon.nova-canvas-v1:0"), body=json.dumps(body))
+        data = json.loads(resp["body"].read())
+        if data.get("error") or not data.get("images"):
+            raise RuntimeError(f"Nova Canvas: {data.get('error') or 'no image returned'}")
+        return base64.b64decode(data["images"][0])
+
+    # gemini / Nano Banana
+    from google import genai
+    from google.genai import types
+    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"], http_options=types.HttpOptions(api_version="v1beta"))
+    prompt = (f"Place this exact product, completely unchanged (same label, colours, text), into this scene: "
+              f"{plan['scene_prompt']}. Vertical 9:16, product centred in the lower half, no text anywhere.")
+    resp = client.models.generate_content(
+        model=IMAGE_MODEL,
+        contents=[types.Part.from_bytes(data=photo_bytes, mime_type=photo_mime), prompt],
+        config=types.GenerateContentConfig(response_modalities=["IMAGE"],
+                                           image_config=types.ImageConfig(aspect_ratio="9:16")))
+    for cand in resp.candidates or []:
+        for part in (cand.content.parts if cand.content else []) or []:
+            if part.inline_data and part.inline_data.data:
+                return part.inline_data.data
+    raise RuntimeError("Image model returned no image (it may have refused the prompt)")
+
+
+# ================================================================ Step 3: video
+
+def _zoom(image_bytes, duration, out_path):
+    """Free 'camera push-in' made by ffmpeg on our own server."""
+    img = out_path + ".png"
+    with open(img, "wb") as f:
+        f.write(image_bytes)
+    fps, frames = 25, int(duration) * 25
+    vf = (f"scale={W * 2}:{H * 2}:force_original_aspect_ratio=increase,crop={W * 2}:{H * 2},"
+          f"zoompan=z='min(1+0.12*on/{frames},1.12)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+          f":d={frames}:s={W}x{H}:fps={fps}")
+    res = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-loop", "1", "-i", img, "-vf", vf,
+                          "-frames:v", str(frames), "-c:v", "libx264", "-preset", "veryfast",
+                          "-pix_fmt", "yuv420p", out_path], capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"zoom failed: {res.stderr[-300:]}")
+    return out_path
+
+
+def _luma(image_bytes, motion_prompt, duration, out_path):
+    """Luma Ray2 on Amazon Bedrock (paid from AWS credits). Output lands in S3, we download it."""
+    if not LUMA_S3_BUCKET:
+        raise RuntimeError("Set LUMA_S3_BUCKET (an S3 bucket in us-west-2) to use VIDEO_PROVIDER=luma")
+    br = _boto("bedrock-runtime", LUMA_REGION)
+    job = br.start_async_invoke(
+        modelId="luma.ray-v2:0",
+        modelInput={
+            "prompt": motion_prompt[:500],
+            "keyframes": {"frame0": {"type": "image", "source": {
+                "type": "base64", "media_type": "image/png", "data": base64.b64encode(image_bytes).decode()}}},
+            "aspect_ratio": "9:16",
+            "duration": "9s" if int(duration) >= 9 else "5s",
+            "resolution": LUMA_RESOLUTION,
+            "loop": False,
+        },
+        outputDataConfig={"s3OutputDataConfig": {"s3Uri": f"s3://{LUMA_S3_BUCKET}/luma/"}},
+    )
+    arn = job["invocationArn"]
+    for _ in range(120):  # up to 20 minutes
+        time.sleep(10)
+        st = br.get_async_invoke(invocationArn=arn)
+        if st["status"] == "Completed":
+            break
+        if st["status"] == "Failed":
+            raise RuntimeError(f"Luma failed: {st.get('failureMessage', '')[:300]}")
+    else:
+        raise RuntimeError("Luma timed out")
+    uri = st["outputDataConfig"]["s3OutputDataConfig"]["s3Uri"]
+    bucket, _, prefix = uri.replace("s3://", "", 1).partition("/")
+    s3 = _boto("s3", LUMA_REGION)
+    keys = [o["Key"] for o in s3.list_objects_v2(Bucket=bucket, Prefix=prefix).get("Contents", [])
+            if o["Key"].endswith(".mp4")]
+    if not keys:
+        raise RuntimeError("Luma finished but no mp4 found in S3")
+    s3.download_file(bucket, keys[0], out_path)
+    return out_path
+
+
+def _fal(image_bytes, motion_prompt, duration, out_path):
+    import fal_client
+    image_url = fal_client.upload(image_bytes, "image/png")
+    result = fal_client.subscribe(VIDEO_MODEL, arguments={
+        "prompt": motion_prompt,
+        "image_url": image_url,
+        "duration": "10" if int(duration) >= 10 else "5",
+        "negative_prompt": "text, letters, watermark, distorted label, changing product, blur, low quality",
+    })
+    with httpx.stream("GET", result["video"]["url"], timeout=300, follow_redirects=True) as r:
+        r.raise_for_status()
+        with open(out_path, "wb") as f:
+            for chunk in r.iter_bytes():
+                f.write(chunk)
+    return out_path
+
+
+def animate(image_bytes, motion_prompt, duration, out_path):
+    if VIDEO_PROVIDER == "luma":
+        return _luma(image_bytes, motion_prompt, duration, out_path)
+    if VIDEO_PROVIDER == "fal":
+        return _fal(image_bytes, motion_prompt, duration, out_path)
+    return _zoom(image_bytes, duration, out_path)
+
+
+# ================================================================ Step 4: compose
+
+def voiceover(text, lang, out_path):
+    """Amazon Polly (paid from AWS credits). Returns None if Polly is not configured."""
+    if not text or os.environ.get("VOICEOVER", "on") == "off":
+        return None
+    try:
+        r = _boto("polly", AWS_REGION).synthesize_speech(
+            Text=text, OutputFormat="mp3", Engine="neural", VoiceId=POLLY_VOICES.get(lang, "Vicki"))
+        with open(out_path, "wb") as f:
+            f.write(r["AudioStream"].read())
+        return out_path
+    except Exception as e:  # no AWS credentials, region without neural voice, ...
+        print(f"[voiceover skipped] {e}")
+        return None
+
+
+def pick_music():
+    if not os.path.isdir(MUSIC_DIR):
+        return None
+    tracks = [f for f in os.listdir(MUSIC_DIR) if f.lower().endswith((".mp3", ".wav", ".m4a"))]
+    return os.path.join(MUSIC_DIR, random.choice(tracks)) if tracks else None
+
+
+def _probe_duration(path):
+    out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                          "-of", "default=nw=1:nk=1", path], capture_output=True, text=True)
+    try:
+        return float(out.stdout.strip())
+    except ValueError:
+        return 5.0
+
+
+def compose(video_in, out_path, headline, subline, logo_path=None, voice_path=None, music_path=None):
+    """Text is drawn by ffmpeg, never by the AI, so it is always spelled correctly."""
+    dur = _probe_duration(video_in)
+    tmp = tempfile.mkdtemp()
+    head_file = os.path.join(tmp, "head.txt")
+    sub_file = os.path.join(tmp, "sub.txt")
+    with open(head_file, "w") as f:
+        f.write("\n".join(textwrap.wrap((headline or "").upper(), 14)))
+    with open(sub_file, "w") as f:
+        f.write("\n".join(textwrap.wrap(subline or "", 26)))
+
+    fade = "if(lt(t,0.4),0,if(lt(t,0.9),(t-0.4)/0.5,1))"
+    v = (f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,"
+         f"drawbox=x=0:y=90:w=iw:h=330:color=black@0.35:t=fill,"
+         f"drawtext=fontfile={FONT}:expansion=none:textfile={head_file}:fontcolor=white:fontsize=72:"
+         f"line_spacing=10:x=(w-text_w)/2:y=130:alpha='{fade}':shadowcolor=black@0.6:shadowx=3:shadowy=3,"
+         f"drawtext=fontfile={FONT}:expansion=none:textfile={sub_file}:fontcolor=white:fontsize=38:"
+         f"x=(w-text_w)/2:y=330:alpha='{fade}'[v0]")
+
+    inputs = ["-i", video_in]
+    filters = [v]
+    vlabel = "[v0]"
+    idx = 1
+    if logo_path:
+        inputs += ["-i", logo_path]
+        filters.append(f"[{idx}:v]scale=160:-1[logo];{vlabel}[logo]overlay=W-w-30:H-h-40[v1]")
+        vlabel = "[v1]"
+        idx += 1
+
+    audio_parts = []
+    if music_path:
+        inputs += ["-stream_loop", "-1", "-i", music_path]
+        filters.append(f"[{idx}:a]volume=0.25,atrim=0:{dur},afade=t=out:st={max(dur - 1, 0)}:d=1[mus]")
+        audio_parts.append("[mus]")
+        idx += 1
+    if voice_path:
+        inputs += ["-i", voice_path]
+        filters.append(f"[{idx}:a]adelay=600|600,volume=1.6[vo]")
+        audio_parts.append("[vo]")
+        idx += 1
+
+    maps = ["-map", vlabel]
+    if len(audio_parts) == 2:
+        filters.append(f"{''.join(audio_parts)}amix=inputs=2:duration=first:dropout_transition=0[aout]")
+        maps += ["-map", "[aout]"]
+    elif len(audio_parts) == 1:
+        maps += ["-map", audio_parts[0]]
+
+    cmd = (["ffmpeg", "-y", "-loglevel", "error"] + inputs +
+           ["-filter_complex", ";".join(filters)] + maps +
+           ["-t", f"{dur:.2f}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", out_path])
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"ffmpeg failed: {res.stderr[-500:]}")
+    return out_path

@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AdGen: photo + 4 words = video ad</title>
+<style>
+  :root { --bg:#0f1115; --card:#181b22; --line:#2a2f3a; --text:#e9ecf1; --muted:#9aa3b2; --accent:#f5b83d; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:16px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); }
+  main { max-width:1100px; margin:0 auto; padding:32px 20px 80px; }
+  h1 { font-size:28px; margin:0 0 4px; } h1 span { color:var(--accent); }
+  .sub { color:var(--muted); margin:0 0 28px; }
+  form { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:22px; display:grid; gap:16px;
+         grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); }
+  label { display:flex; flex-direction:column; gap:6px; font-size:14px; color:var(--muted); }
+  input, select, textarea { background:#0c0e12; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:10px 12px; font:inherit; }
+  textarea { resize:vertical; min-height:42px; }
+  .wide { grid-column:1/-1; }
+  button { background:var(--accent); color:#1a1300; border:0; border-radius:10px; padding:14px 18px; font-weight:700; font-size:16px; cursor:pointer; }
+  button:disabled { opacity:.5; cursor:wait; }
+  #status { margin:22px 0 10px; color:var(--muted); min-height:24px; }
+  #grid { display:grid; gap:18px; grid-template-columns:repeat(auto-fill,minmax(260px,1fr)); }
+  .ad { background:var(--card); border:1px solid var(--line); border-radius:14px; overflow:hidden; display:flex; flex-direction:column; }
+  .ad video, .ad .ph { width:100%; aspect-ratio:9/16; background:#000; display:block; object-fit:cover; }
+  .ad .ph { display:flex; align-items:center; justify-content:center; color:var(--muted); font-size:14px; padding:20px; text-align:center; }
+  .ad .meta { padding:12px 14px; display:grid; gap:8px; }
+  .ad .style { font-size:13px; color:var(--muted); }
+  .row { display:flex; gap:8px; }
+  .row button, .row a { flex:1; text-align:center; background:#0c0e12; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px; font-size:15px; font-weight:600; text-decoration:none; }
+  .row button.on { border-color:var(--accent); color:var(--accent); }
+  .err { color:#ff8a80; font-size:13px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Ad<span>Gen</span></h1>
+  <p class="sub">Product photo + 3–4 words → ready-to-post vertical video ads.</p>
+
+  <form id="f">
+    <label>Brand / customer<input name="brand" required placeholder="e.g. omveda"></label>
+    <label>3–4 words<input name="words" required placeholder="Black Friday 30% off"></label>
+    <label>Language
+      <select name="lang"><option value="de">German</option><option value="en">English</option></select></label>
+    <label>Length
+      <select name="duration"><option value="5">5 seconds</option><option value="10">10 seconds</option></select></label>
+    <label>Product photo<input type="file" name="photo" accept="image/png,image/jpeg,image/webp" required></label>
+    <label>Logo (optional, PNG)<input type="file" name="logo" accept="image/png"></label>
+    <label class="wide">Brand notes (optional, remembered): style rules for this customer
+      <textarea id="notes" placeholder="calm and premium, natural Ayurvedic look, gold and dark green, no loud music"></textarea></label>
+    <button class="wide" id="go">Create ads</button>
+  </form>
+
+  <div id="status"></div>
+  <div id="grid"></div>
+</main>
+
+<script>
+const $ = s => document.querySelector(s);
+const STATUS = { queued:"Waiting…", planning:"Writing the ad ideas…", generating:"Creating videos (2–5 min)…",
+                 image:"Building the scene…", video:"Animating…", compose:"Adding text, logo, music, voice…",
+                 done:"Done", error:"Failed" };
+
+$('input[name=brand]').addEventListener('change', async e => {
+  const b = e.target.value.trim(); if (!b) return;
+  const r = await fetch('/api/brands/' + encodeURIComponent(b));
+  if (r.ok) { const m = await r.json(); $('#notes').value = m.notes || '';
+    if (m.liked.length) $('#status').textContent = `Remembering ${m.liked.length} ad(s) this brand liked.`; }
+});
+
+$('#f').addEventListener('submit', async e => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  if (!fd.get('logo') || !fd.get('logo').size) fd.delete('logo');
+  $('#go').disabled = true; $('#grid').innerHTML = ''; $('#status').textContent = 'Uploading…';
+  await fetch('/api/brands/' + encodeURIComponent(fd.get('brand').trim()), {
+    method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify({notes:$('#notes').value}) });
+  const r = await fetch('/api/jobs', { method:'POST', body:fd });
+  const j = await r.json();
+  if (!r.ok) { $('#status').textContent = j.detail || 'Error'; $('#go').disabled = false; return; }
+  poll(j.job_id);
+});
+
+async function poll(id) {
+  const r = await fetch('/api/jobs/' + id); const job = await r.json();
+  $('#status').textContent = job.status === 'error' ? 'Error: ' + job.error : STATUS[job.status] || job.status;
+  render(job.variants);
+  const busy = job.status !== 'error' && (job.status !== 'done' || job.variants.some(v => !['done','error'].includes(v.status)));
+  if (busy) setTimeout(() => poll(id), 4000); else { $('#go').disabled = false;
+    if (job.status === 'done') $('#status').textContent = 'Done. Rate them 👍 / 👎 so the next ads fit this brand better.'; }
+}
+
+const cards = {};
+function render(variants) {
+  for (const v of variants) {
+    let el = cards[v.id];
+    if (!el) { el = cards[v.id] = document.createElement('div'); el.className = 'ad'; $('#grid').appendChild(el); }
+    const key = v.status + (v.video_url || '') + v.rating;
+    if (el.dataset.key === key) continue; el.dataset.key = key;
+    const media = v.video_url
+      ? `<video src="${v.video_url}" controls playsinline loop muted autoplay></video>`
+      : `<div class="ph">${STATUS[v.status] || v.status}</div>`;
+    el.innerHTML = `${media}<div class="meta">
+      <strong>${esc(v.headline || '')}</strong><span class="style">${esc(v.style || '')}</span>
+      ${v.error ? `<span class="err">${esc(v.error)}</span>` : ''}
+      ${v.video_url ? `<div class="row">
+        <button class="${v.rating===1?'on':''}" onclick="rate(${v.id},${v.rating===1?0:1})">👍</button>
+        <button class="${v.rating===-1?'on':''}" onclick="rate(${v.id},${v.rating===-1?0:-1})">👎</button>
+        <a href="${v.video_url}?download=1">⬇ Download</a></div>` : ''}</div>`;
+  }
+}
+async function rate(id, val) {
+  await fetch(`/api/variants/${id}/rate`, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({rating:val}) });
+  const el = cards[id]; el.dataset.key = '';
+  el.querySelectorAll('.row button').forEach((b,i) => b.classList.toggle('on', (i===0 && val===1) || (i===1 && val===-1)));
+  el.querySelector('.row button:nth-child(1)').setAttribute('onclick', `rate(${id},${val===1?0:1})`);
+  el.querySelector('.row button:nth-child(2)').setAttribute('onclick', `rate(${id},${val===-1?0:-1})`);
+}
+function esc(s) { return s.replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+</script>
+</body>
+</html>
