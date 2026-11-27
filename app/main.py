@@ -75,7 +75,8 @@ def run_variant(job, variant_id, plan, photo, mime, logo_path, cutout_png=None, 
         if cutout_png is not None:  # VIDEO_PROVIDER=template: no scene image, the template is the video
             db.run("UPDATE variants SET status='video' WHERE id=?", (variant_id,))
             raw = pipeline.animate_template(cutout_png, plan, i, job["words"], job["duration"],
-                                            os.path.join(d, f"raw_{i}.mp4"), colors, logo_path)
+                                            os.path.join(d, f"raw_{i}.mp4"), colors, logo_path,
+                                            job.get("badge"))
             db.run("UPDATE variants SET status='compose' WHERE id=?", (variant_id,))
             voice = pipeline.voiceover(plan.get("voiceover"), job["lang"], os.path.join(d, f"voice_{i}.mp3"))
             final = pipeline.compose(raw, os.path.join(d, f"ad_{i}.mp4"), None, None, None, voice,
@@ -140,7 +141,7 @@ def run_job(job_id):
         memory = db.brand_memory(job["brand"])
         try:
             plans = pipeline.plan_ads(job["words"], photo, mime, job["lang"], NUM_VARIANTS, memory,
-                                      product=_kit_info(job.get("kit_id")))
+                                      product=_kit_info(job.get("kit_id")), badge=job.get("badge"))
         except Exception as e:
             if pipeline.VIDEO_PROVIDER != "template":
                 raise
@@ -148,7 +149,7 @@ def run_job(job_id):
             plans = pipeline.fallback_plans(job["words"], job["lang"], NUM_VARIANTS)
 
         if pipeline.VIDEO_PROVIDER == "template":
-            plans = pipeline.assign_templates(plans, NUM_VARIANTS, job["words"])
+            plans = pipeline.assign_templates(plans, NUM_VARIANTS, f'{job["words"]} {job.get("badge") or ""}')
         db.run("UPDATE jobs SET status='generating' WHERE id=?", (job_id,))
         cutout_png = colors = None
         workers = None
@@ -190,27 +191,58 @@ async def create_job(
     words: str = Form(...),
     lang: str = Form("de"),
     duration: int = Form(5),
-    photo: UploadFile = File(...),
+    photo: list[UploadFile] | None = File(None),   # up to 5 photos; the first is used for now
     logo: UploadFile | None = File(None),
     kit_id: str | None = Form(None),          # product page loaded via /api/brandkit (optional)
+    kit_image: str | None = Form(None),       # chosen product image from that page, e.g. "img_0.jpg"
+    badge: str | None = Form(None),           # optional price/discount badge, e.g. "-30%"
     user=Depends(auth),
 ):
     if db.jobs_today() >= MAX_JOBS_PER_DAY:
         raise HTTPException(429, f"Daily limit of {MAX_JOBS_PER_DAY} jobs reached (cost guard).")
     if len(words.split()) > 8:
         raise HTTPException(400, "Keep it short: 3-4 words are enough.")
-    mime = photo.content_type or "image/jpeg"
-    if mime not in ("image/jpeg", "image/png", "image/webp"):
-        raise HTTPException(400, "Photo must be JPG, PNG or WEBP.")
-    photo_bytes = await photo.read()
-    if len(photo_bytes) > 10 * 1024 * 1024:
-        raise HTTPException(400, "Photo too large (max 10 MB).")
+    kit_id = kit_id if kit_id and kit_id.isalnum() and len(kit_id) == 16 else None
+    uploads = [p for p in (photo or []) if p is not None and p.filename][:5]
+    if uploads:
+        mime = uploads[0].content_type or "image/jpeg"
+        if mime not in ("image/jpeg", "image/png", "image/webp"):
+            raise HTTPException(400, "Photo must be JPG, PNG or WEBP.")
+        photo_bytes = await uploads[0].read()
+        if len(photo_bytes) > 10 * 1024 * 1024:
+            raise HTTPException(400, "Photo too large (max 10 MB).")
+    elif kit_id and kit_image and kit_image.startswith("img_") and kit_file_path(kit_id, kit_image):
+        with open(kit_file_path(kit_id, kit_image), "rb") as f:
+            photo_bytes = f.read()
+        mime = "image/png" if kit_image.endswith(".png") else "image/jpeg"
+    else:
+        raise HTTPException(400, "Upload a product photo or load a product page and pick an image.")
+    if mime == "image/webp":                  # store as PNG so the rest of the pipeline sees jpg/png only
+        from PIL import Image
+        import io as _io
+        try:
+            im = Image.open(_io.BytesIO(photo_bytes))
+            if im.width * im.height > 40_000_000:
+                raise ValueError("too many pixels")
+            buf = _io.BytesIO()
+            im.save(buf, "PNG")
+        except Exception:
+            raise HTTPException(400, "Could not read that WEBP photo (broken or too large).")
+        photo_bytes, mime = buf.getvalue(), "image/png"
 
     brand = brand.strip().lower()[:60]
-    kit_id = kit_id if kit_id and kit_id.isalnum() and len(kit_id) == 16 else None
-    job_id = db.run("INSERT INTO jobs(brand, words, lang, duration, kit_id) VALUES(?,?,?,?,?)",
+    badge = (badge or "").strip()[:14] or None
+    kit = _kit_info(kit_id)
+    if kit and (kit.get("colors") or kit.get("logo_file")):   # the product page's brand look -> this brand
+        logo_src = os.path.join(db.DATA_DIR, "brandkit", kit_id, "logo.png") if kit.get("logo_file") else None
+        brand_logo = None
+        if logo_src and os.path.exists(logo_src):
+            brand_logo = os.path.join(_brand_dir(brand), "logo.png")
+            shutil.copyfile(logo_src, brand_logo)
+        db.set_brand_kit(brand, kit.get("colors"), brand_logo)
+    job_id = db.run("INSERT INTO jobs(brand, words, lang, duration, kit_id, badge) VALUES(?,?,?,?,?,?)",
                     (brand, words.strip(), lang if lang in ("de", "en") else "de", 10 if duration >= 10 else 5,
-                     kit_id))
+                     kit_id, badge))
     d = job_dir(job_id)
     with open(os.path.join(d, "product" + (".png" if mime == "image/png" else ".jpg")), "wb") as f:
         f.write(photo_bytes)

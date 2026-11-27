@@ -54,6 +54,8 @@ def init():
         jcols = {r["name"] for r in c.execute("PRAGMA table_info(jobs)").fetchall()}
         if "kit_id" not in jcols:
             c.execute("ALTER TABLE jobs ADD COLUMN kit_id TEXT")      # product page used for this job
+        if "badge" not in jcols:
+            c.execute("ALTER TABLE jobs ADD COLUMN badge TEXT")       # price/discount badge typed by the user
 
 
 @contextmanager

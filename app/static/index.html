@@ -30,6 +30,18 @@
   .row button, .row a { flex:1; text-align:center; background:#0c0e12; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px; font-size:15px; font-weight:600; text-decoration:none; }
   .row button.on { border-color:var(--accent); color:var(--accent); }
   .err { color:#ff8a80; font-size:13px; }
+  .linkrow { display:flex; gap:8px; flex-wrap:wrap; } .linkrow input { flex:1 1 260px; min-width:0; }
+  .linkrow button { padding:10px 16px; font-size:15px; }
+  #kit { grid-column:1/-1; border:1px dashed var(--line); border-radius:10px; padding:14px; display:grid; gap:10px; }
+  #kit .head { display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
+  #kit .head img { height:44px; max-width:140px; object-fit:contain; background:#fff; border-radius:6px; padding:4px; }
+  #kit .name { font-weight:700; } #kit .price { color:var(--accent); font-weight:700; }
+  .sw { display:inline-block; width:22px; height:22px; border-radius:50%; border:2px solid var(--line); vertical-align:middle; margin-right:4px; }
+  .thumbs { display:flex; gap:10px; flex-wrap:wrap; }
+  .thumbs button { background:#fff; padding:4px; border:3px solid transparent; border-radius:10px; width:96px; height:96px; }
+  .thumbs button.sel { border-color:var(--accent); }
+  .thumbs img { width:100%; height:100%; object-fit:contain; display:block; }
+  .hint { font-size:13px; color:var(--muted); }
 </style>
 </head>
 <body>
@@ -44,7 +56,13 @@
       <select name="lang"><option value="de">German</option><option value="en">English</option></select></label>
     <label>Length
       <select name="duration"><option value="5">5 seconds</option><option value="10">10 seconds</option></select></label>
-    <label>Product photo<input type="file" name="photo" accept="image/png,image/jpeg,image/webp" required></label>
+    <label class="wide">Product page link (optional): loads product photo, name, price, logo and brand colours
+      <span class="linkrow"><input id="url" type="url" placeholder="https://shop.example.com/products/..." autocomplete="off">
+      <button type="button" id="load">Load product</button></span></label>
+    <div id="kit" hidden></div>
+    <label>Product photo(s) <span class="hint" id="photohint">up to 5, the first is used</span>
+      <input type="file" name="photo" accept="image/png,image/jpeg,image/webp" multiple></label>
+    <label>Discount / price badge (optional)<input name="badge" maxlength="14" placeholder="-30%"></label>
     <label>Logo (optional, PNG)<input type="file" name="logo" accept="image/png"></label>
     <label class="wide">Brand notes (optional, remembered): style rules for this customer
       <textarea id="notes" placeholder="calm and premium, natural Ayurvedic look, gold and dark green, no loud music"></textarea></label>
@@ -68,10 +86,50 @@ $('input[name=brand]').addEventListener('change', async e => {
     if (m.liked.length) $('#status').textContent = `Remembering ${m.liked.length} ad(s) this brand liked.`; }
 });
 
+let kit = null, kitImage = null;
+$('#load').addEventListener('click', async () => {
+  const url = $('#url').value.trim(); if (!url) { $('#url').focus(); return; }
+  const btn = $('#load'); btn.disabled = true; btn.textContent = 'Loading…';
+  $('#kit').hidden = false; $('#kit').innerHTML = '<span class="hint">Reading the product page (up to 30 s)…</span>';
+  try {
+    const r = await fetch('/api/brandkit', { method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ url, brand: $('input[name=brand]').value.trim() || null }) });
+    const j = await r.json();
+    if (!r.ok) { kit = kitImage = null; $('#kit').innerHTML = `<span class="err">${esc(typeof j.detail === 'string' ? j.detail : 'Could not read that page.')}</span>`; return; }
+    kit = j; kitImage = j.images.length ? j.images[0].file : null;
+    if (!$('input[name=brand]').value.trim() && j.brand) $('input[name=brand]').value = j.brand;
+    if (j.price_text) $('input[name=badge]').placeholder = `-30% or ${j.price_text}`;
+    renderKit();
+  } catch (err) { kit = kitImage = null; $('#kit').innerHTML = `<span class="err">Could not read that page.</span>`; }
+  finally { btn.disabled = false; btn.textContent = 'Load product'; }
+});
+$('#url').addEventListener('input', () => { if (!$('#url').value.trim()) { kit = kitImage = null; $('#kit').hidden = true; } });
+
+function renderKit() {
+  const k = kit;
+  $('#kit').innerHTML = `<div class="head">
+      ${k.logo_url ? `<img src="${esc(k.logo_url)}" alt="logo">` : ''}
+      <div><div class="name">${esc(k.name || 'Product')}</div>
+      ${k.price_text ? `<span class="price">${esc(k.price_text)}</span> ` : ''}
+      ${k.colors.map(c => `<span class="sw" style="background:${esc(c)}" title="${esc(c)}"></span>`).join('')}
+      ${k.colors.length ? '' : '<span class="hint">no brand colours found: colours come from the product</span>'}</div></div>
+    ${k.images.length ? `<span class="hint">Pick the product image to use (no upload needed):</span>
+      <div class="thumbs">${k.images.map(im => `<button type="button" data-file="${esc(im.file)}" class="${im.file===kitImage?'sel':''}">
+        <img src="${esc(im.url)}" alt=""></button>`).join('')}</div>`
+      : '<span class="err">No product images found on that page: please upload a photo.</span>'}`;
+  $('#kit').querySelectorAll('.thumbs button').forEach(b => b.addEventListener('click', () => { kitImage = b.dataset.file; renderKit(); }));
+  $('#photohint').textContent = kitImage ? 'optional: an upload replaces the picked image' : 'up to 5, the first is used';
+}
+
 $('#f').addEventListener('submit', async e => {
   e.preventDefault();
   const fd = new FormData(e.target);
   if (!fd.get('logo') || !fd.get('logo').size) fd.delete('logo');
+  const photos = fd.getAll('photo').filter(f => f && f.size);
+  fd.delete('photo'); photos.slice(0, 5).forEach(f => fd.append('photo', f));
+  if (!photos.length && !kitImage) { $('#status').textContent = 'Please upload a product photo or load a product page and pick an image.'; return; }
+  if (kit) { fd.append('kit_id', kit.kit_id); if (kitImage) fd.append('kit_image', kitImage); }
+  if (!fd.get('badge')) fd.delete('badge');
   $('#go').disabled = true; $('#grid').innerHTML = ''; $('#status').textContent = 'Uploading…';
   await fetch('/api/brands/' + encodeURIComponent(fd.get('brand').trim()), {
     method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify({notes:$('#notes').value}) });
@@ -117,7 +175,7 @@ async function rate(id, val) {
   el.querySelector('.row button:nth-child(1)').setAttribute('onclick', `rate(${id},${val===1?0:1})`);
   el.querySelector('.row button:nth-child(2)').setAttribute('onclick', `rate(${id},${val===-1?0:-1})`);
 }
-function esc(s) { return s.replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+function esc(s) { return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 </script>
 </body>
 </html>

@@ -184,7 +184,7 @@ def fallback_plans(words, lang, n):
     return out
 
 
-def plan_ads(words, photo_bytes, photo_mime, lang, n, memory, _retry=True, product=None):
+def plan_ads(words, photo_bytes, photo_mime, lang, n, memory, _retry=True, product=None, badge=None):
     """product: optional product page info (name, description, category, price) from the brand kit."""
     language = {"de": "German", "en": "English"}.get(lang, "German")
     user_text = (
@@ -195,6 +195,8 @@ def plan_ads(words, photo_bytes, photo_mime, lang, n, memory, _retry=True, produ
         f"Ads they LIKED recently (newest first): {json.dumps(memory.get('liked', []), ensure_ascii=False)}\n"
         f"Ads they DISLIKED recently: {json.dumps(memory.get('disliked', []), ensure_ascii=False)}\n"
     )
+    if badge:
+        user_text += f"Price/discount badge shown in the video: {badge!r} (use it as the badge, copy fits it)\n"
     if product:
         info = {k: product.get(k) for k in ("name", "brand", "category", "price_text", "description")
                 if product.get(k)}
@@ -266,7 +268,7 @@ def plan_ads(words, photo_bytes, photo_mime, lang, n, memory, _retry=True, produ
         except (json.JSONDecodeError, KeyError, TypeError):
             if _retry:
                 print(f"plan_ads: bad JSON ({e}), asking the LLM again", flush=True)
-                return plan_ads(words, photo_bytes, photo_mime, lang, n, memory, _retry=False, product=product)
+                return plan_ads(words, photo_bytes, photo_mime, lang, n, memory, _retry=False, product=product, badge=badge)
             raise RuntimeError(f"Planner returned invalid JSON: {e}") from e
     if not variants:
         raise RuntimeError("Planner returned zero variants")
@@ -313,9 +315,23 @@ def cutout(photo_bytes):
     from PIL import Image
     src = Image.open(io.BytesIO(photo_bytes))
     src.load()
-    src = src.convert("RGB")
     if max(src.size) > 1600:                          # keep memory/CPU low on the 2 GB box
         src.thumbnail((1600, 1600), Image.LANCZOS)
+    if src.mode in ("RGBA", "LA", "PA") or (src.mode == "P" and "transparency" in src.info):
+        rgba = src.convert("RGBA")
+        alpha = rgba.getchannel("A")
+        clear = sum(alpha.point(lambda a: 255 if a < 16 else 0).histogram()[255:]) / float(alpha.width * alpha.height)
+        if clear > 0.05:                              # already cut out (shop PNGs): keep it, don't re-cut
+            bbox = alpha.point(lambda a: 255 if a > 24 else 0).getbbox()
+            if bbox:
+                out = io.BytesIO()
+                rgba.crop(bbox).save(out, "PNG")
+                return out.getvalue()
+        flat = Image.new("RGB", rgba.size, (255, 255, 255))   # transparent -> white, never black
+        flat.paste(rgba, (0, 0), alpha)
+        src = flat
+    else:
+        src = src.convert("RGB")
     result = None
     try:
         from rembg import remove
@@ -527,20 +543,27 @@ def assign_templates(plans, n, words="", order=None):
     return out[:n]
 
 
-def badge_for(plan, words):
-    """Price/discount text for the badge: the planner's badge, else a '-30%' / '30 %' found in the words."""
+_DISCOUNT_RE = re.compile(r"-\s?\d{1,2}\s?%|\b\d{1,2}\s?%(?=\s*(?:rabatt|off|günstiger|reduziert))", re.I)
+_PRICE_RE = re.compile(r"\d+(?:[.,]\d{1,2})?\s?(?:€|eur\b|\$|£|chf\b)|(?:€|\$|£)\s?\d", re.I)
+
+
+def badge_for(plan, words, override=None):
+    """Badge text: what the user typed in the badge field, else the planner's badge if it is a real price or
+    discount, else a discount in the words ("-30%", "30% Rabatt"). Never "100%" from "100% natürlich"."""
+    if override and override.strip():
+        return override.strip()[:14]
     b = (plan.get("badge") or "").strip()
-    if not b:
-        m = re.search(r"-?\d{1,3}\s?%", words or "")
-        b = m.group(0).replace(" ", "") if m else ""
-    return b[:14]
+    if b and (_DISCOUNT_RE.search(b) or _PRICE_RE.search(b)):
+        return b[:14]
+    m = _DISCOUNT_RE.search(words or "")
+    return m.group(0).replace(" ", "")[:14] if m else ""
 
 
-def animate_template(cutout_png, plan, idx, words, duration, out_path, colors=None, logo_path=None):
+def animate_template(cutout_png, plan, idx, words, duration, out_path, colors=None, logo_path=None, badge=None):
     """VIDEO_PROVIDER=template: the finished motion-design video, text and logo already drawn."""
     from . import templates
     return templates.render(template_for(idx, plan), cutout_png, out_path, plan.get("headline"),
-                            plan.get("subline"), badge_for(plan, words), colors, logo_path, duration)
+                            plan.get("subline"), badge_for(plan, words, badge), colors, logo_path, duration)
 
 
 def animate(image_bytes, motion_prompt, duration, out_path):
