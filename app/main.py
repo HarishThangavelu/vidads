@@ -12,7 +12,9 @@ from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel
 
-from . import db, pipeline
+import shutil
+
+from . import brandkit, db, pipeline
 
 NUM_VARIANTS = int(os.environ.get("NUM_VARIANTS", "3"))
 MAX_JOBS_PER_DAY = int(os.environ.get("MAX_JOBS_PER_DAY", "20"))   # cost guard
@@ -119,13 +121,30 @@ def _job_inputs(job_id):
     return photo, mime, (logo if os.path.exists(logo) else None)
 
 
+def _brand_dir(brand):
+    import hashlib
+    safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in brand)[:40] or "_"
+    safe += "-" + hashlib.sha1(brand.encode()).hexdigest()[:8]     # "a.b" and "a_b" get different folders
+    d = os.path.join(db.DATA_DIR, "brands", safe)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
 def run_job(job_id):
     job = db.q("SELECT * FROM jobs WHERE id=?", (job_id,))[0]
     try:
         photo, mime, logo_path = _job_inputs(job_id)
+        kit = db.brand_kit(job["brand"])
+        logo_path = logo_path or kit["logo_path"]            # uploaded logo wins, else the brand's saved logo
         db.run("UPDATE jobs SET status='planning' WHERE id=?", (job_id,))
         memory = db.brand_memory(job["brand"])
-        plans = pipeline.plan_ads(job["words"], photo, mime, job["lang"], NUM_VARIANTS, memory)
+        try:
+            plans = pipeline.plan_ads(job["words"], photo, mime, job["lang"], NUM_VARIANTS, memory)
+        except Exception as e:
+            if pipeline.VIDEO_PROVIDER != "template":
+                raise
+            print(f"[planner fallback] {type(e).__name__}: {str(e)[:200]}", flush=True)
+            plans = pipeline.fallback_plans(job["words"], job["lang"], NUM_VARIANTS)
 
         if pipeline.VIDEO_PROVIDER == "template":
             plans = pipeline.assign_templates(plans, NUM_VARIANTS)
@@ -138,7 +157,7 @@ def run_job(job_id):
             with open(os.path.join(job_dir(job_id), "cutout.png"), "wb") as f:
                 f.write(cutout_png)
             from . import templates
-            colors = templates.colors_from_image(cutout_png)   # replaced by brand-kit colours in Task 3
+            colors = kit["colors"] or templates.colors_from_image(cutout_png)  # brand colours, else product's
             workers = TEMPLATE_WORKERS
         work = []
         for i, plan in enumerate(plans):
@@ -219,6 +238,61 @@ def get_job(job_id: int, user=Depends(auth)):
     return {**rows[0], "variants": variants, "jobs_ahead": ahead}
 
 
+class BrandKitRequest(BaseModel):
+    url: str
+    brand: str | None = None
+
+
+@app.post("/api/brandkit")
+def post_brandkit(body: BrandKitRequest, user=Depends(auth)):
+    """Read a product page: name, price, description, images, logo, colours. Saves colours + logo to the brand."""
+    kit_id, d = brandkit.new_kit_dir(db.DATA_DIR)
+    try:
+        kit = brandkit.from_product_url(body.url[:2000], d)
+    except brandkit.BrandKitError as e:
+        shutil.rmtree(d, ignore_errors=True)
+        raise HTTPException(422, str(e))
+    except Exception as e:
+        traceback.print_exc()
+        shutil.rmtree(d, ignore_errors=True)
+        raise HTTPException(502, f"Could not read that page ({type(e).__name__}). Please upload photos instead.")
+    with open(os.path.join(d, "kit.json"), "w") as f:
+        json.dump(kit, f, ensure_ascii=False)
+    brand = (body.brand or "").strip().lower()[:60]
+    if brand and (kit["colors"] or kit["logo_file"]):
+        logo_path = None
+        if kit["logo_file"]:
+            logo_path = os.path.join(_brand_dir(brand), "logo.png")
+            shutil.copyfile(os.path.join(d, kit["logo_file"]), logo_path)
+        db.set_brand_kit(brand, kit["colors"], logo_path)
+    return {
+        "kit_id": kit_id, "url": kit["url"], "name": kit["name"], "brand": kit["brand"],
+        "description": kit["description"], "price": kit["price"], "currency": kit["currency"],
+        "price_text": kit["price_text"], "colors": kit["colors"], "saved_to_brand": brand or None,
+        "logo_url": f"/api/brandkit/{kit_id}/file/{kit['logo_file']}" if kit["logo_file"] else None,
+        "images": [{**im, "url": f"/api/brandkit/{kit_id}/file/{im['file']}"} for im in kit["images"]],
+    }
+
+
+def kit_file_path(kit_id, name):
+    """Path of a file saved by /api/brandkit, or None (ids and names are checked, no path tricks)."""
+    if not (kit_id.isalnum() and len(kit_id) == 16):
+        return None
+    if name != "logo.png" and not (name.startswith("img_") and name[4:].split(".")[0].isdigit()
+                                   and name.rsplit(".", 1)[-1] in ("jpg", "png")):
+        return None
+    p = os.path.join(db.DATA_DIR, "brandkit", kit_id, name)
+    return p if os.path.exists(p) else None
+
+
+@app.get("/api/brandkit/{kit_id}/file/{name}")
+def brandkit_file(kit_id: str, name: str, user=Depends(auth)):
+    p = kit_file_path(kit_id, name)
+    if not p:
+        raise HTTPException(404)
+    return FileResponse(p, media_type="image/png" if p.endswith(".png") else "image/jpeg")
+
+
 class Rating(BaseModel):
     rating: int  # -1, 0, 1
 
@@ -246,7 +320,9 @@ class Notes(BaseModel):
 
 @app.get("/api/brands/{brand}")
 def get_brand(brand: str, user=Depends(auth)):
-    return db.brand_memory(brand.strip().lower())
+    b = brand.strip().lower()
+    kit = db.brand_kit(b)
+    return {**db.brand_memory(b), "colors": kit["colors"], "has_logo": bool(kit["logo_path"])}
 
 
 @app.put("/api/brands/{brand}")

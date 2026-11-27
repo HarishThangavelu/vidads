@@ -45,6 +45,12 @@ def init():
     os.makedirs(DATA_DIR, exist_ok=True)
     with conn() as c:
         c.executescript(SCHEMA)
+        # safe migrations: add columns only if missing (old databases keep their data)
+        cols = {r["name"] for r in c.execute("PRAGMA table_info(brands)").fetchall()}
+        if "colors" not in cols:
+            c.execute("ALTER TABLE brands ADD COLUMN colors TEXT NOT NULL DEFAULT '[]'")   # JSON list of hex
+        if "logo_path" not in cols:
+            c.execute("ALTER TABLE brands ADD COLUMN logo_path TEXT")
 
 
 @contextmanager
@@ -82,6 +88,27 @@ def brand_notes(brand):
 def set_brand_notes(brand, notes):
     run("INSERT INTO brands(name, notes) VALUES(?, ?) "
         "ON CONFLICT(name) DO UPDATE SET notes = excluded.notes", (brand, notes))
+
+
+def set_brand_kit(brand, colors=None, logo_path=None):
+    """Store brand colours and/or logo (from a product page). None = keep what is stored."""
+    run("INSERT INTO brands(name) VALUES(?) ON CONFLICT(name) DO NOTHING", (brand,))
+    if colors:
+        run("UPDATE brands SET colors=? WHERE name=?", (json.dumps(colors), brand))
+    if logo_path:
+        run("UPDATE brands SET logo_path=? WHERE name=?", (logo_path, brand))
+
+
+def brand_kit(brand):
+    rows = q("SELECT colors, logo_path FROM brands WHERE name = ?", (brand,))
+    if not rows:
+        return {"colors": [], "logo_path": None}
+    try:
+        colors = json.loads(rows[0]["colors"] or "[]")
+    except ValueError:
+        colors = []
+    logo = rows[0]["logo_path"]
+    return {"colors": colors, "logo_path": logo if logo and os.path.exists(logo) else None}
 
 
 def brand_memory(brand):

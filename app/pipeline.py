@@ -81,6 +81,38 @@ flickers gently, leaves move slightly. The product stays completely still and un
 """
 
 
+def _call_with_retries(fn, tries=3):
+    """Retry temporary LLM errors (overloaded 503, rate limit 429, timeouts) with a short backoff."""
+    for attempt in range(tries):
+        try:
+            return fn()
+        except Exception as e:
+            msg = f"{type(e).__name__} {e}"
+            transient = any(k in msg for k in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "overloaded",
+                                                "Timeout", "timed out", "500 INTERNAL", "ServerError"))
+            if not transient or attempt == tries - 1:
+                raise
+            wait = (5, 15)[min(attempt, 1)]
+            print(f"plan_ads: LLM busy ({msg[:80]}), retry in {wait}s", flush=True)
+            time.sleep(wait)
+
+
+def fallback_plans(words, lang, n):
+    """No LLM available: simple plans from the customer's own words, so a template job still delivers."""
+    w = " ".join((words or "").split())
+    de = lang != "en"
+    sub = {"premium": "Jetzt entdecken" if de else "Discover it now",
+           "sale": "Nur für kurze Zeit" if de else "Limited time only",
+           "natural": "Natürlich gut" if de else "Naturally good"}
+    out = []
+    for i in range(n):
+        t = TEMPLATE_ORDER[i % len(TEMPLATE_ORDER)]
+        out.append({"style": t.capitalize(), "template": t, "headline": w, "subline": sub[t],
+                    "voiceover": "", "badge": "", "product_label": "the product", "scene_prompt": "",
+                    "motion_prompt": "", "_fallback": True})
+    return out
+
+
 def plan_ads(words, photo_bytes, photo_mime, lang, n, memory, _retry=True):
     language = {"de": "German", "en": "English"}.get(lang, "German")
     user_text = (
@@ -98,46 +130,50 @@ def plan_ads(words, photo_bytes, photo_mime, lang, n, memory, _retry=True):
                       + "; ".join(f"variant {i + 1} = {looks[template_for(i)]}" for i in range(n))
                       + f". Return exactly {n} variants. Add \"template\": \"premium\" | \"sale\" | \"natural\" "
                       "to each variant (one of each). Write headline, subline and voiceover to fit each look.\n")
-    if LLM_PROVIDER == "anthropic":
-        import anthropic
-        msg = anthropic.Anthropic().messages.create(
-            model=LLM_MODEL, max_tokens=3000, system=PLAN_SYSTEM,
-            messages=[{"role": "user", "content": [
-                {"type": "image", "source": {"type": "base64", "media_type": photo_mime,
-                                             "data": base64.b64encode(photo_bytes).decode()}},
-                {"type": "text", "text": user_text}]}])
-        text = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
-    elif LLM_PROVIDER == "gemini":  # Google AI Studio key, has a free tier
+    def _call():
+        if LLM_PROVIDER == "anthropic":
+            import anthropic
+            msg = anthropic.Anthropic().messages.create(
+                model=LLM_MODEL, max_tokens=3000, system=PLAN_SYSTEM,
+                messages=[{"role": "user", "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": photo_mime,
+                                                 "data": base64.b64encode(photo_bytes).decode()}},
+                    {"type": "text", "text": user_text}]}])
+            text = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
+        elif LLM_PROVIDER == "gemini":  # Google AI Studio key, has a free tier
 
-        from google import genai
+            from google import genai
 
-        from google.genai import types
+            from google.genai import types
 
-        client = genai.Client(api_key=os.environ["GEMINI_API_KEY"], http_options=types.HttpOptions(api_version="v1beta"))  # keep a reference, or it closes mid-request
-        resp = client.models.generate_content(
+            client = genai.Client(api_key=os.environ["GEMINI_API_KEY"], http_options=types.HttpOptions(api_version="v1beta"))  # keep a reference, or it closes mid-request
+            resp = client.models.generate_content(
 
-            model=LLM_MODEL,
+                model=LLM_MODEL,
 
-            contents=[types.Part.from_bytes(data=photo_bytes, mime_type=photo_mime), user_text],
+                contents=[types.Part.from_bytes(data=photo_bytes, mime_type=photo_mime), user_text],
 
-            config=types.GenerateContentConfig(system_instruction=PLAN_SYSTEM, temperature=0.8,
+                config=types.GenerateContentConfig(system_instruction=PLAN_SYSTEM, temperature=0.8,
 
-                                               response_mime_type="application/json"))
+                                                   response_mime_type="application/json"))
 
-        text = resp.text or ""
+            text = resp.text or ""
 
-    else:  # bedrock Converse API: works with Amazon Nova, Claude and other Bedrock models
-        fmt = {"image/png": "png", "image/webp": "webp"}.get(photo_mime, "jpeg")
-        resp = _boto("bedrock-runtime", BEDROCK_REGION).converse(
-            modelId=LLM_MODEL,
-            system=[{"text": PLAN_SYSTEM}],
-            messages=[{"role": "user", "content": [
-                {"image": {"format": fmt, "source": {"bytes": photo_bytes}}},
-                {"text": user_text}]}],
-            inferenceConfig={"maxTokens": 3000, "temperature": 0.8},
-        )
-        text = "".join(c.get("text", "") for c in resp["output"]["message"]["content"])
+        else:  # bedrock Converse API: works with Amazon Nova, Claude and other Bedrock models
+            fmt = {"image/png": "png", "image/webp": "webp"}.get(photo_mime, "jpeg")
+            resp = _boto("bedrock-runtime", BEDROCK_REGION).converse(
+                modelId=LLM_MODEL,
+                system=[{"text": PLAN_SYSTEM}],
+                messages=[{"role": "user", "content": [
+                    {"image": {"format": fmt, "source": {"bytes": photo_bytes}}},
+                    {"text": user_text}]}],
+                inferenceConfig={"maxTokens": 3000, "temperature": 0.8},
+            )
+            text = "".join(c.get("text", "") for c in resp["output"]["message"]["content"])
 
+        return text
+
+    text = _call_with_retries(_call)
     match = re.search(r"\{.*\}", text, re.S)
     if not match:
         raise RuntimeError(f"Planner returned no JSON: {text[:300]}")

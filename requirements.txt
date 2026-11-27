@@ -9,3 +9,6 @@ boto3>=1.35
 pillow>=10
 rembg[cpu]>=2.0.50
 onnxruntime>=1.17
+beautifulsoup4>=4.12
+lxml>=5.0
+cairosvg>=2.7
