@@ -61,13 +61,29 @@ Rules:
 - scene_prompt, motion_prompt and product_label are ALWAYS in English (the image/video models only read English).
 - headline: max 4 words, punchy, in the requested language. subline: max 6 words, requested language.
 - voiceover: one short sentence (max 12 words), requested language, natural, no hype words like "revolutionary".
+- First decide the product "category" from the photo and any product page info, then follow its playbook
+  for scene_prompt, motion_prompt, mood and copy:
+  meat_grill: sizzle, flames, glistening close-ups, dark warm tones, energetic
+  packaged_food: steam, crumbs, bright table, appetite appeal, friendly
+  organic_ingredients (raw ingredients, ayurveda, organic): macro textures, roots/leaves/grains, natural
+    daylight, calm, trustworthy
+  beverages: condensation, splashes, ice, fresh, cool tones
+  cosmetics: soft light, water ripples, clean, premium
+  places (hotel, rooms, venues): slow gimbal walk-through feel, daylight, spacious, calm
+  fashion (fashion, accessories): bold colour blocks, fast cuts, confident
+  other: clean studio look
+- Copy quality: write natural, correct, idiomatic text in the requested language. In German use proper
+  compound words ("Bohnenvielfalt", not "Bohnen Vielfalt"), correct capitalisation and umlauts, no
+  anglicisms unless the customer used them. Short and punchy. Re-read every headline, subline and voiceover
+  and fix spelling and grammar before answering.
 - If the brand has liked earlier ads, make all variants but the LAST one close to those styles, and make the
   LAST variant deliberately different (new mood/setting) so we learn if their taste changes.
   If there is no history, make every variant a clearly different style.
 - Avoid anything resembling the disliked ads.
 
-Answer with JSON only, no prose: {"variants": [{"style": "...", "product_label": "...", "scene_prompt": "...",
-"motion_prompt": "...", "headline": "...", "subline": "...", "voiceover": "...", "badge": "..."}]}
+Answer with JSON only, no prose: {"category": "...", "variants": [{"style": "...", "product_label": "...",
+"scene_prompt": "...", "motion_prompt": "...", "headline": "...", "subline": "...", "voiceover": "...",
+"badge": "..."}]}
 
 badge: a price or discount ONLY if the customer's words contain one (e.g. "-30%", "19,99 €"), copied exactly;
 otherwise "". Never invent prices or discounts.
@@ -79,6 +95,61 @@ premium natural mood, shallow depth of field, empty calm space in the upper thir
 motion_prompt: max 300 characters, what moves, e.g. "slow camera push-in, soft mist drifting, golden light
 flickers gently, leaves move slightly. The product stays completely still and unchanged."
 """
+
+
+CATEGORIES = ("meat_grill", "packaged_food", "organic_ingredients", "beverages", "cosmetics", "places",
+              "fashion", "other")
+CATEGORY_LABELS = {"meat_grill": "Meat & grill", "packaged_food": "Packaged food", "organic_ingredients":
+                   "Organic & natural", "beverages": "Beverages", "cosmetics": "Cosmetics", "places": "Places",
+                   "fashion": "Fashion", "other": "Other"}
+# brand-less fallback colours per category (used only when neither brand kit nor product gives colours)
+CATEGORY_COLORS = {"meat_grill": ["#b5381f", "#e08a2e"], "packaged_food": ["#e2862b", "#d6402f"],
+                   "organic_ingredients": ["#6f8f3a", "#c08b5c"], "beverages": ["#1f7fb8", "#4fc1d9"],
+                   "cosmetics": ["#c98a9b", "#b9a37a"], "places": ["#3f7d8c", "#c9a46a"],
+                   "fashion": ["#222a6b", "#e0473c"], "other": ["#3a6ea5", "#c9a24a"]}
+_SALE_RE = re.compile(
+    r"(?:^|\s)-\s?\d{1,2}\s?%"                                    # "-30%"
+    r"|\b\d{1,2}\s?%\s*(?:rabatt|off|günstiger|reduziert)"          # "30% Rabatt"
+    r"|\b(?:rabatt|sale|angebot|sonderangebot|black friday|cyber monday|deals?|reduziert|sparen|gratis"
+    r"|discount|offer|aktion|schnäppchen)\b", re.I)
+
+
+def is_sale(text):
+    """Real discount/offer wording ("-30%", "Black Friday", "Rabatt"), not "100% natürlich" or "ideal"."""
+    return bool(_SALE_RE.search(text or ""))
+
+
+def template_order(category, words, badge=""):
+    """Which look comes first: sale words -> sale first; natural products -> natural first; else premium."""
+    if is_sale(f"{words} {badge}"):
+        return ("sale", "premium", "natural") if category != "organic_ingredients" else ("sale", "natural", "premium")
+    if category in ("organic_ingredients", "packaged_food"):
+        return ("natural", "premium", "sale")
+    if category in ("cosmetics", "places", "beverages"):
+        return ("premium", "natural", "sale")
+    if category in ("fashion", "meat_grill"):
+        return ("sale", "premium", "natural")
+    return TEMPLATE_ORDER
+
+
+def _plan_schema(n):
+    """Gemini structured output: always valid JSON with exactly n variants."""
+    from google.genai import types
+    S, T = types.Schema, types.Type
+    s = lambda d="": S(type=T.STRING, description=d or None)
+    variant = S(type=T.OBJECT, properties={
+        "template": S(type=T.STRING, enum=list(TEMPLATE_ORDER)),
+        "style": s(), "product_label": s(), "scene_prompt": s(), "motion_prompt": s(),
+        "headline": s("max 4 words"), "subline": s("max 6 words"), "voiceover": s("max 12 words"),
+        "badge": s("price/discount from the customer's words, else empty"),
+    }, required=["template", "style", "product_label", "scene_prompt", "motion_prompt", "headline",
+                 "subline", "voiceover", "badge"],
+        property_ordering=["template", "style", "product_label", "scene_prompt", "motion_prompt", "headline",
+                           "subline", "voiceover", "badge"])
+    return S(type=T.OBJECT, properties={
+        "category": S(type=T.STRING, enum=list(CATEGORIES)),
+        "variants": S(type=T.ARRAY, items=variant, min_items=n, max_items=n),
+    }, required=["category", "variants"], property_ordering=["category", "variants"])
 
 
 def _call_with_retries(fn, tries=3):
@@ -109,11 +180,12 @@ def fallback_plans(words, lang, n):
         t = TEMPLATE_ORDER[i % len(TEMPLATE_ORDER)]
         out.append({"style": t.capitalize(), "template": t, "headline": w, "subline": sub[t],
                     "voiceover": "", "badge": "", "product_label": "the product", "scene_prompt": "",
-                    "motion_prompt": "", "_fallback": True})
+                    "motion_prompt": "", "category": "other", "_fallback": True})
     return out
 
 
-def plan_ads(words, photo_bytes, photo_mime, lang, n, memory, _retry=True):
+def plan_ads(words, photo_bytes, photo_mime, lang, n, memory, _retry=True, product=None):
+    """product: optional product page info (name, description, category, price) from the brand kit."""
     language = {"de": "German", "en": "English"}.get(lang, "German")
     user_text = (
         f"Words from the customer: {words!r}\n"
@@ -123,6 +195,12 @@ def plan_ads(words, photo_bytes, photo_mime, lang, n, memory, _retry=True):
         f"Ads they LIKED recently (newest first): {json.dumps(memory.get('liked', []), ensure_ascii=False)}\n"
         f"Ads they DISLIKED recently: {json.dumps(memory.get('disliked', []), ensure_ascii=False)}\n"
     )
+    if product:
+        info = {k: product.get(k) for k in ("name", "brand", "category", "price_text", "description")
+                if product.get(k)}
+        if info.get("description"):
+            info["description"] = info["description"][:500]
+        user_text += f"Product page info: {json.dumps(info, ensure_ascii=False)}\n"
     if VIDEO_PROVIDER == "template":
         looks = {"premium": "dark, elegant premium look", "sale": "bold, loud sale/offer look",
                  "natural": "light, warm, calm natural look"}
@@ -154,8 +232,8 @@ def plan_ads(words, photo_bytes, photo_mime, lang, n, memory, _retry=True):
                 contents=[types.Part.from_bytes(data=photo_bytes, mime_type=photo_mime), user_text],
 
                 config=types.GenerateContentConfig(system_instruction=PLAN_SYSTEM, temperature=0.8,
-
-                                                   response_mime_type="application/json"))
+                                                   response_mime_type="application/json",
+                                                   response_schema=_plan_schema(n)))
 
             text = resp.text or ""
 
@@ -179,17 +257,26 @@ def plan_ads(words, photo_bytes, photo_mime, lang, n, memory, _retry=True):
         raise RuntimeError(f"Planner returned no JSON: {text[:300]}")
     raw = match.group(0)
     try:
-        variants = json.loads(raw)["variants"][:n]
+        data = json.loads(raw)
+        variants = data["variants"][:n]
     except (json.JSONDecodeError, KeyError, TypeError) as e:
         try:  # LLMs sometimes emit trailing commas; repair that once
-            variants = json.loads(re.sub(r",\s*([}\]])", r"\1", raw))["variants"][:n]
+            data = json.loads(re.sub(r",\s*([}\]])", r"\1", raw))
+            variants = data["variants"][:n]
         except (json.JSONDecodeError, KeyError, TypeError):
             if _retry:
                 print(f"plan_ads: bad JSON ({e}), asking the LLM again", flush=True)
-                return plan_ads(words, photo_bytes, photo_mime, lang, n, memory, _retry=False)
+                return plan_ads(words, photo_bytes, photo_mime, lang, n, memory, _retry=False, product=product)
             raise RuntimeError(f"Planner returned invalid JSON: {e}") from e
     if not variants:
         raise RuntimeError("Planner returned zero variants")
+    variants = [v for v in variants if isinstance(v, dict)]
+    if not variants:
+        raise RuntimeError("Planner returned zero variants")
+    category = data.get("category") if isinstance(data, dict) else None
+    category = category if category in CATEGORIES else "other"
+    for v in variants:
+        v["category"] = category
     return variants
 
 
@@ -403,7 +490,7 @@ _LOOK_WORDS = {"premium": ("premium", "elegant", "dark", "luxur"), "sale": ("sal
                "natural": ("natural", "natur", "calm", "warm", "light")}
 
 
-def assign_templates(plans, n):
+def assign_templates(plans, n, words="", order=None):
     """Template mode: give every plan a distinct template and make sure there are n plans.
 
     LLMs sometimes return fewer variants or skip a look; we match each plan to the look it was written for
@@ -427,11 +514,14 @@ def assign_templates(plans, n):
             break
         if t in used:
             continue
-        src = rest.pop(0) if rest else dict(out[-1] if out else plans[0])
+        src = rest.pop(0) if rest else dict(out[-1] if out else plans[0])   # reuse text, new look
         src = dict(src, template=t)
         used.add(t)
         out.append(src)
-    out.sort(key=lambda p: looks.index(p["template"]))
+    if order is None:
+        cat = next((p.get("category") for p in plans if p.get("category")), "other")
+        order = template_order(cat, words, next((p.get("badge") for p in plans if p.get("badge")), ""))
+    out.sort(key=lambda p: list(order).index(p["template"]))
     for p in out:
         p["style"] = p["template"].capitalize()
     return out[:n]

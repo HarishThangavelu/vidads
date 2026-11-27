@@ -102,7 +102,7 @@ function render(variants) {
       ? `<video src="${v.video_url}" controls playsinline loop muted autoplay></video>`
       : `<div class="ph">${STATUS[v.status] || v.status}</div>`;
     el.innerHTML = `${media}<div class="meta">
-      <strong>${esc(v.headline || '')}</strong><span class="style">${esc(v.style || '')}</span>
+      <strong>${esc(v.headline || '')}</strong><span class="style">${esc(v.style || '')}${v.category ? ' · ' + esc(v.category) : ''}</span>
       ${v.error ? `<span class="err">${esc(v.error)}</span>` : ''}
       ${v.video_url ? `<div class="row">
         <button class="${v.rating===1?'on':''}" onclick="rate(${v.id},${v.rating===1?0:1})">👍</button>

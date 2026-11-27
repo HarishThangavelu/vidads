@@ -139,7 +139,8 @@ def run_job(job_id):
         db.run("UPDATE jobs SET status='planning' WHERE id=?", (job_id,))
         memory = db.brand_memory(job["brand"])
         try:
-            plans = pipeline.plan_ads(job["words"], photo, mime, job["lang"], NUM_VARIANTS, memory)
+            plans = pipeline.plan_ads(job["words"], photo, mime, job["lang"], NUM_VARIANTS, memory,
+                                      product=_kit_info(job.get("kit_id")))
         except Exception as e:
             if pipeline.VIDEO_PROVIDER != "template":
                 raise
@@ -147,7 +148,7 @@ def run_job(job_id):
             plans = pipeline.fallback_plans(job["words"], job["lang"], NUM_VARIANTS)
 
         if pipeline.VIDEO_PROVIDER == "template":
-            plans = pipeline.assign_templates(plans, NUM_VARIANTS)
+            plans = pipeline.assign_templates(plans, NUM_VARIANTS, job["words"])
         db.run("UPDATE jobs SET status='generating' WHERE id=?", (job_id,))
         cutout_png = colors = None
         workers = None
@@ -157,7 +158,8 @@ def run_job(job_id):
             with open(os.path.join(job_dir(job_id), "cutout.png"), "wb") as f:
                 f.write(cutout_png)
             from . import templates
-            colors = kit["colors"] or templates.colors_from_image(cutout_png)  # brand colours, else product's
+            colors = (kit["colors"] or templates.colors_from_image(cutout_png)        # brand, else product,
+                      or pipeline.CATEGORY_COLORS.get(plans[0].get("category"), []))  # else category colours
             workers = TEMPLATE_WORKERS
         work = []
         for i, plan in enumerate(plans):
@@ -190,6 +192,7 @@ async def create_job(
     duration: int = Form(5),
     photo: UploadFile = File(...),
     logo: UploadFile | None = File(None),
+    kit_id: str | None = Form(None),          # product page loaded via /api/brandkit (optional)
     user=Depends(auth),
 ):
     if db.jobs_today() >= MAX_JOBS_PER_DAY:
@@ -204,8 +207,10 @@ async def create_job(
         raise HTTPException(400, "Photo too large (max 10 MB).")
 
     brand = brand.strip().lower()[:60]
-    job_id = db.run("INSERT INTO jobs(brand, words, lang, duration) VALUES(?,?,?,?)",
-                    (brand, words.strip(), lang if lang in ("de", "en") else "de", 10 if duration >= 10 else 5))
+    kit_id = kit_id if kit_id and kit_id.isalnum() and len(kit_id) == 16 else None
+    job_id = db.run("INSERT INTO jobs(brand, words, lang, duration, kit_id) VALUES(?,?,?,?,?)",
+                    (brand, words.strip(), lang if lang in ("de", "en") else "de", 10 if duration >= 10 else 5,
+                     kit_id))
     d = job_dir(job_id)
     with open(os.path.join(d, "product" + (".png" if mime == "image/png" else ".jpg")), "wb") as f:
         f.write(photo_bytes)
@@ -229,6 +234,7 @@ def get_job(job_id: int, user=Depends(auth)):
     for v in variants:
         p = json.loads(v.pop("plan_json"))
         v.update(style=p.get("style"), headline=p.get("headline"), subline=p.get("subline"),
+                 category=pipeline.CATEGORY_LABELS.get(p.get("category")) if p.get("category") else None,
                  voiceover=p.get("voiceover"))
         v["video_url"] = f"/api/variants/{v['id']}/video" if v.pop("video_path") else None
     ahead = 0
@@ -272,6 +278,17 @@ def post_brandkit(body: BrandKitRequest, user=Depends(auth)):
         "logo_url": f"/api/brandkit/{kit_id}/file/{kit['logo_file']}" if kit["logo_file"] else None,
         "images": [{**im, "url": f"/api/brandkit/{kit_id}/file/{im['file']}"} for im in kit["images"]],
     }
+
+
+def _kit_info(kit_id):
+    """Saved product page info for a job (or None)."""
+    if not kit_id or not (kit_id.isalnum() and len(kit_id) == 16):
+        return None
+    try:
+        with open(os.path.join(db.DATA_DIR, "brandkit", kit_id, "kit.json"), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
 
 
 def kit_file_path(kit_id, name):

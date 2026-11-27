@@ -51,6 +51,9 @@ def init():
             c.execute("ALTER TABLE brands ADD COLUMN colors TEXT NOT NULL DEFAULT '[]'")   # JSON list of hex
         if "logo_path" not in cols:
             c.execute("ALTER TABLE brands ADD COLUMN logo_path TEXT")
+        jcols = {r["name"] for r in c.execute("PRAGMA table_info(jobs)").fetchall()}
+        if "kit_id" not in jcols:
+            c.execute("ALTER TABLE jobs ADD COLUMN kit_id TEXT")      # product page used for this job
 
 
 @contextmanager

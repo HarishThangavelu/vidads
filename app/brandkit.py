@@ -367,6 +367,16 @@ def from_product_url(url, out_dir):
             price = _meta(soup, "product:price:amount", "og:price:amount")
             currency = _meta(soup, "product:price:currency", "og:price:currency")
         brand = _s(product.get("brand"))
+        crumbs = []                                   # breadcrumbs help the planner pick the category
+        for o in ld:
+            if "breadcrumblist" in _types(o) and isinstance(o.get("itemListElement"), list):
+                for it in o["itemListElement"]:
+                    if isinstance(it, dict):
+                        nm = _s(it.get("name")) or (_s(it["item"].get("name")) if isinstance(it.get("item"), dict) else None)
+                        if nm:
+                            crumbs.append(nm)
+                break
+        category = " > ".join(x for x in [_s(product.get("category"))] + crumbs[:-1] if x)[:200] or None
 
         # ---- product images: JSON-LD first, then og:image / twitter:image / image_src
         cands = _images_of(product.get("image"))
@@ -436,6 +446,7 @@ def from_product_url(url, out_dir):
             "name": (name or "").strip()[:200],
             "brand": (brand or "").strip()[:100] or None,
             "description": (desc or "").strip()[:1000],
+            "category": category,
             "price": price,
             "currency": currency,
             "price_text": _fmt_price(price, currency),
