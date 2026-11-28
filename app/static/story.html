@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AdGen: story ad</title>
+<style>
+  :root { --bg:#0f1115; --card:#181b22; --line:#2a2f3a; --text:#e9ecf1; --muted:#9aa3b2; --accent:#f5b83d; --warn:#ffcc80; --err:#ff8a80; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:16px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); }
+  main { max-width:1100px; margin:0 auto; padding:32px 20px 80px; }
+  h1 { font-size:28px; margin:0 0 4px; } h1 span { color:var(--accent); }
+  h2 { font-size:20px; margin:0; }
+  .sub { color:var(--muted); margin:0 0 22px; } .sub a, .nav a { color:var(--accent); }
+  .nav { margin:0 0 20px; font-size:14px; color:var(--muted); }
+  form, .panel { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:22px; display:grid; gap:16px; }
+  form { grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); }
+  label { display:flex; flex-direction:column; gap:6px; font-size:14px; color:var(--muted); }
+  input, select, textarea { background:#0c0e12; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:9px 11px; font:inherit; font-size:15px; }
+  textarea { resize:vertical; min-height:40px; }
+  .wide { grid-column:1/-1; }
+  button { background:var(--accent); color:#1a1300; border:0; border-radius:10px; padding:12px 18px; font-weight:700; font-size:16px; cursor:pointer; }
+  button:disabled { opacity:.5; cursor:wait; }
+  button.ghost { background:#0c0e12; color:var(--text); border:1px solid var(--line); font-weight:600; font-size:14px; padding:7px 11px; border-radius:8px; }
+  button.ghost:hover:not(:disabled) { border-color:var(--accent); }
+  .hint { font-size:13px; color:var(--muted); } .err { color:var(--err); font-size:14px; } .warn { color:var(--warn); font-size:14px; }
+  .linkrow { display:flex; gap:8px; flex-wrap:wrap; } .linkrow input { flex:1 1 260px; min-width:0; }
+  #kit { border:1px dashed var(--line); border-radius:10px; padding:14px; display:grid; gap:10px; }
+  .pics { display:flex; gap:10px; flex-wrap:wrap; }
+  .pic { position:relative; width:112px; }
+  .pic .im { background:#fff; padding:4px; border:3px solid transparent; border-radius:10px; width:112px; height:112px; display:block; cursor:pointer; }
+  .pic.sel .im { border-color:var(--accent); }
+  .pic img { width:100%; height:100%; object-fit:contain; display:block; }
+  .pic .no { position:absolute; top:6px; left:6px; background:var(--accent); color:#1a1300; border-radius:50%; width:24px; height:24px; font-size:13px; font-weight:800; display:flex; align-items:center; justify-content:center; }
+  .pic .star { position:absolute; top:4px; right:4px; background:#0c0e12cc; color:var(--muted); border:1px solid var(--line); border-radius:8px; font-size:13px; padding:2px 6px; cursor:pointer; }
+  .pic.pack .star { color:#1a1300; background:var(--accent); border-color:var(--accent); font-weight:800; }
+  .pic .alt { font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; margin-top:2px; }
+  #recent { display:flex; gap:10px; flex-wrap:wrap; margin:18px 0 0; }
+  #recent button { display:flex; gap:8px; align-items:center; text-align:left; }
+  #recent img { width:34px; height:34px; object-fit:contain; background:#fff; border-radius:6px; }
+  #board { margin-top:26px; display:grid; gap:16px; }
+  .bhead { display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap; align-items:center; }
+  .tag { display:inline-block; font-size:12px; border:1px solid var(--line); border-radius:999px; padding:1px 9px; color:var(--muted); margin-right:4px; }
+  .tag.product { color:var(--accent); border-color:var(--accent); } .tag.endcard { color:#8fd6a0; border-color:#8fd6a0; }
+  .shots { display:grid; gap:12px; }
+  .shot { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:14px; display:grid; gap:12px; grid-template-columns:120px 1fr; }
+  .shot .ref { width:120px; height:150px; background:#0c0e12; border-radius:10px; display:flex; align-items:center; justify-content:center; overflow:hidden; color:var(--muted); font-size:12px; text-align:center; padding:6px; }
+  .shot .ref img { width:100%; height:100%; object-fit:contain; background:#fff; border-radius:6px; }
+  .shot .body { display:grid; gap:8px; min-width:0; }
+  .shot .top { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .shot .top strong { margin-right:4px; }
+  .shot .grid2 { display:grid; gap:8px; grid-template-columns:1fr 1fr; }
+  .shot .tools { display:flex; gap:6px; flex-wrap:wrap; }
+  .shot.busy { opacity:.6; pointer-events:none; }
+  .count { font-size:12px; color:var(--muted); } .count.bad { color:var(--err); }
+  details summary { cursor:pointer; font-size:13px; color:var(--muted); }
+  .script { font-size:15px; line-height:1.6; color:var(--text); background:#0c0e12; border-radius:10px; padding:12px 14px; }
+  .end { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  .end img { height:40px; max-width:120px; object-fit:contain; background:#fff; border-radius:6px; padding:3px; }
+  @media (max-width:640px) { .shot { grid-template-columns:1fr; } .shot .ref { width:100%; height:180px; } .shot .grid2 { grid-template-columns:1fr; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Ad<span>Gen</span> story ad</h1>
+  <p class="sub">Product page → AI storyboard of 5-second shots → you review it → video. Nothing is rendered before you approve.</p>
+  <p class="nav"><a href="/">← Quick ads (5–10 s)</a></p>
+
+  <form id="f">
+    <label>Brand / customer<input name="brand" required placeholder="e.g. omveda"></label>
+    <label>Language
+      <select name="lang"><option value="de">German</option><option value="en">English</option></select></label>
+    <label>Length
+      <select name="total_s"><option value="15">15 s (3 shots)</option><option value="30" selected>30 s (6 shots)</option><option value="45">45 s (9 shots)</option></select></label>
+    <label>Brief (optional, a few words)<input name="brief" maxlength="100" placeholder="e.g. Pizza-Abend, Black Friday"></label>
+    <label class="wide">Product page link
+      <span class="linkrow"><input id="url" type="url" placeholder="https://shop.example.com/products/..." autocomplete="off">
+      <button type="button" id="load">Load product</button></span></label>
+    <div id="kit" class="wide" hidden></div>
+    <label class="wide">Extra photos (optional) <span class="hint">added after the picked images</span>
+      <input type="file" id="photos" accept="image/png,image/jpeg,image/webp" multiple></label>
+    <button class="wide" id="go">Write storyboard</button>
+    <div id="fstatus" class="wide hint"></div>
+  </form>
+  <div id="recent"></div>
+
+  <section id="board" hidden></section>
+</main>
+
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const words = s => (s || '').trim().split(/\s+/).filter(Boolean).length;
+const KIND = { story:'Story', product:'Product', endcard:'End card' };
+let kit = null, picked = [], pack = null;     // picked: kit file names in click order
+let sb = null, pollTimer = null;
+
+async function api(url, opts = {}) {
+  const r = await fetch(url, opts);
+  let j = null; try { j = await r.json(); } catch {}
+  if (!r.ok) throw new Error(j && typeof j.detail === 'string' ? j.detail : `Error ${r.status}`);
+  return j;
+}
+const jsonOpts = (method, body) => ({ method, headers:{'Content-Type':'application/json'}, body:JSON.stringify(body) });
+
+// ---------------------------------------------------------------- product page + image picking
+$('#load').addEventListener('click', async () => {
+  const url = $('#url').value.trim(); if (!url) { $('#url').focus(); return; }
+  const btn = $('#load'); btn.disabled = true; btn.textContent = 'Loading…';
+  $('#kit').hidden = false; $('#kit').innerHTML = '<span class="hint">Reading the product page (up to 30 s)…</span>';
+  try {
+    kit = await api('/api/brandkit', jsonOpts('POST', { url, brand: $('input[name=brand]').value.trim() || null }));
+    picked = kit.images.map(im => im.file); pack = picked[0] || null;     // default: all images, first = packshot
+    if (!$('input[name=brand]').value.trim() && kit.brand) $('input[name=brand]').value = kit.brand;
+    renderKit();
+  } catch (e) { kit = null; picked = []; pack = null; $('#kit').innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+  finally { btn.disabled = false; btn.textContent = 'Load product'; }
+});
+
+function renderKit() {
+  if (!kit) return;
+  $('#kit').innerHTML = `<div><strong>${esc(kit.name || 'Product')}</strong> ${kit.price_text ? `<span class="hint">· ${esc(kit.price_text)}</span>` : ''}</div>
+    ${kit.images.length ? `<span class="hint">Click images to use them (the number is the order). ★ marks the <b>packshot</b>: the main product image used in product shots and on the end card.</span>
+    <div class="pics">${kit.images.map(im => {
+      const n = picked.indexOf(im.file);
+      return `<div class="pic ${n >= 0 ? 'sel' : ''} ${im.file === pack ? 'pack' : ''}" data-file="${esc(im.file)}">
+        <button type="button" class="im" title="${esc(im.alt || '')}"><img src="${esc(im.url)}" alt="${esc(im.alt || '')}"></button>
+        ${n >= 0 ? `<span class="no">${n + 1}</span>` : ''}
+        <span class="star" title="Use as packshot">★</span>
+        <div class="alt">${esc(im.alt || '')}</div></div>`; }).join('')}</div>
+    <span class="hint">${picked.length} of ${kit.images.length} images picked.</span>`
+    : '<span class="err">No product images found on that page: please upload photos below.</span>'}`;
+  $('#kit').querySelectorAll('.pic').forEach(el => {
+    const f = el.dataset.file;
+    el.querySelector('.im').addEventListener('click', () => {
+      const i = picked.indexOf(f);
+      if (i >= 0) { picked.splice(i, 1); if (pack === f) pack = picked[0] || null; }
+      else { picked.push(f); if (!pack) pack = f; }
+      renderKit();
+    });
+    el.querySelector('.star').addEventListener('click', () => { if (!picked.includes(f)) picked.push(f); pack = f; renderKit(); });
+  });
+}
+
+$('#f').addEventListener('submit', async e => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  const files = [...$('#photos').files].filter(f => f.size);
+  if (!picked.length && !files.length) { $('#fstatus').textContent = 'Load a product page and pick images, or upload photos.'; return; }
+  if (kit) { fd.append('kit_id', kit.kit_id); fd.append('kit_images', picked.join(',')); }
+  files.slice(0, 12).forEach(f => fd.append('photo', f));
+  fd.append('packshot', pack && picked.includes(pack) ? pack : (picked.length ? picked[0] : 'upload:0'));
+  $('#go').disabled = true; $('#fstatus').textContent = 'Uploading…';
+  try {
+    const j = await api('/api/storyboards', { method:'POST', body:fd });
+    $('#fstatus').textContent = '';
+    openBoard(j.id);
+  } catch (err) { $('#fstatus').innerHTML = `<span class="err">${esc(err.message)}</span>`; }
+  finally { $('#go').disabled = false; }
+});
+
+// ---------------------------------------------------------------- recent storyboards
+async function loadRecent() {
+  try {
+    const rows = await api('/api/storyboards');
+    $('#recent').innerHTML = rows.length ? '<span class="hint" style="align-self:center">Recent:</span>' + rows.slice(0, 8).map(r =>
+      `<button class="ghost" data-id="${r.id}">${r.packshot_url ? `<img src="${esc(r.packshot_url)}" alt="">` : ''}
+       <span>${esc(r.title || r.brand)}<br><span class="hint">#${r.id} · ${esc(r.status)} · ${r.total_s} s</span></span></button>`).join('') : '';
+    $('#recent').querySelectorAll('button').forEach(b => b.addEventListener('click', () => openBoard(+b.dataset.id)));
+  } catch {}
+}
+
+// ---------------------------------------------------------------- storyboard review
+async function openBoard(id) {
+  clearTimeout(pollTimer);
+  location.hash = 'sb=' + id;
+  try { sb = await api('/api/storyboards/' + id); } catch (e) { $('#board').hidden = false; $('#board').innerHTML = `<div class="err">${esc(e.message)}</div>`; return; }
+  renderBoard();
+  if (sb.status === 'drafting') pollTimer = setTimeout(() => openBoard(id), 3000);
+  else loadRecent();
+}
+
+function imgUrl(file) { const im = sb.images.find(i => i.file === file); return im ? im.url : null; }
+function imgNo(file) { return sb.images.findIndex(i => i.file === file) + 1; }
+
+function renderBoard() {
+  const b = $('#board'); b.hidden = false;
+  if (sb.status === 'drafting') { b.innerHTML = `<div class="panel"><h2>Writing the storyboard…</h2><span class="hint">The director is looking at ${sb.images.length} image(s) and the product page (about 20–60 s).</span></div>`; if (!b.dataset.scrolled) { b.dataset.scrolled = 1; b.scrollIntoView({behavior:'smooth'}); } return; }
+  if (sb.status === 'error') { b.innerHTML = `<div class="panel"><h2>Storyboard failed</h2><span class="err">${esc(sb.error)}</span></div>`; return; }
+  delete b.dataset.scrolled;
+  const editable = ['draft', 'approved'].includes(sb.status);
+  const last = sb.shots.length - 1;
+  b.innerHTML = `
+    <div class="bhead"><div><h2>${esc(sb.title || 'Storyboard')} <span class="hint">#${sb.id}</span></h2>
+      <span class="hint">${esc(sb.product.name || sb.brand)} · ${sb.total_s} s · ${sb.shots.length} shots${sb.category ? ' · ' + esc(sb.category.replace('_', ' ')) : ''}</span></div>
+      <div>${sb.status === 'approved' ? '<span class="tag endcard">approved</span>' : '<span class="tag">draft</span>'}</div></div>
+    ${sb.warnings.map(w => `<div class="warn">⚠ ${esc(w)}</div>`).join('')}
+    <div class="shots">${sb.shots.map((s, i) => shotCard(s, i, last, editable)).join('')}</div>
+    <div class="panel"><strong>Voiceover script</strong><div class="script">${sb.shots.map(s => esc(s.voiceover)).filter(Boolean).join(' ')}</div>
+      <span class="hint">${words(sb.shots.map(s => s.voiceover).join(' '))} words, about ${Math.round(words(sb.shots.map(s => s.voiceover).join(' ')) / 2.6)} s spoken for ${sb.total_s} s of video.</span></div>
+    <div class="panel">
+      ${sb.status === 'approved'
+        ? `<strong>Approved ✓</strong><span class="hint">The storyboard is locked in for rendering. Video rendering is being connected next (Day 2); editing a shot sets it back to draft.</span>`
+        : `<button id="approve">Make video</button><span class="hint">Approving starts the (paid) video work. Check captions and voiceover first.</span>`}
+    </div>`;
+  if (!editable) return;
+  b.querySelectorAll('.shot').forEach(el => wireShot(el));
+  const ap = $('#approve');
+  if (ap) ap.addEventListener('click', async () => {
+    ap.disabled = true;
+    try { sb = await api(`/api/storyboards/${sb.id}/approve`, { method:'POST' }); renderBoard(); }
+    catch (e) { ap.disabled = false; alert(e.message); }
+  });
+}
+
+function shotCard(s, i, last, editable) {
+  const ref = s.reference_image ? `<img src="${esc(imgUrl(s.reference_image))}" alt="">` : (s.kind === 'endcard' ? '' : 'no reference image<br>(text → video)');
+  const dis = editable ? '' : 'disabled';
+  if (s.kind === 'endcard') return `
+    <div class="shot" data-id="${s.id}">
+      <div class="ref">${ref}</div>
+      <div class="body">
+        <div class="top"><strong>${i + 1}. End card</strong><span class="tag endcard">${s.duration_s} s</span><span class="hint">made by us: packshot + logo + price + call to action</span></div>
+        <div class="end">${sb.logo_url ? `<img src="${esc(sb.logo_url)}" alt="logo">` : ''}${sb.product.price_text ? `<strong>${esc(sb.product.price_text)}</strong>` : '<span class="hint">no price</span>'}</div>
+        <div class="grid2">
+          <label>Call to action (on screen) <span class="count" data-for="caption"></span><input data-f="caption" value="${esc(s.caption)}" ${dis}></label>
+          <label>Voiceover <span class="count" data-for="voiceover"></span><textarea data-f="voiceover" rows="2" ${dis}>${esc(s.voiceover)}</textarea></label>
+        </div>
+        <div class="tools"><button type="button" class="ghost" data-a="rethink" ${dis}>✨ New idea</button><span class="err" data-err></span></div>
+      </div></div>`;
+  return `
+    <div class="shot" data-id="${s.id}">
+      <div class="ref">${ref}</div>
+      <div class="body">
+        <div class="top"><strong>${i + 1}.</strong><span class="tag ${s.kind}">${KIND[s.kind]}</span><span class="tag">${s.duration_s} s</span>
+          <select data-f="camera" ${dis}>${sb.cameras.map(c => `<option ${c === s.camera ? 'selected' : ''}>${c}</option>`).join('')}</select>
+          <select data-f="reference_image" ${dis}>${s.kind === 'product' ? '' : `<option value="">no image</option>`}
+            ${sb.images.map((im, k) => `<option value="${esc(im.file)}" ${im.file === s.reference_image ? 'selected' : ''}>image ${k + 1}${im.file === sb.packshot ? ' ★ packshot' : ''}</option>`).join('')}</select></div>
+        <div class="grid2">
+          <label>Caption (on screen) <span class="count" data-for="caption"></span><input data-f="caption" value="${esc(s.caption)}" ${dis}></label>
+          <label>Voiceover <span class="count" data-for="voiceover"></span><textarea data-f="voiceover" rows="2" ${dis}>${esc(s.voiceover)}</textarea></label>
+        </div>
+        <details><summary>Video prompt (English, for the video model)</summary><textarea data-f="prompt" rows="3" style="width:100%;margin-top:6px" ${dis}>${esc(s.prompt)}</textarea></details>
+        <div class="tools">
+          <button type="button" class="ghost" data-a="up" ${i === 0 ? 'disabled' : dis}>↑</button>
+          <button type="button" class="ghost" data-a="down" ${i >= last - 1 ? 'disabled' : dis}>↓</button>
+          <button type="button" class="ghost" data-a="rethink" ${dis}>✨ New idea</button>
+          <button type="button" class="ghost" data-a="delete" ${dis}>🗑 Delete</button>
+          <span class="err" data-err></span></div>
+      </div></div>`;
+}
+
+function wireShot(el) {
+  const id = +el.dataset.id;
+  const err = el.querySelector('[data-err]');
+  const counts = () => {
+    for (const [f, max] of [['caption', 6], ['voiceover', 14]]) {
+      const inp = el.querySelector(`[data-f=${f}]`), c = el.querySelector(`[data-for=${f}]`);
+      if (inp && c) { const n = words(inp.value); c.textContent = `${n}/${max} words`; c.classList.toggle('bad', n > max); }
+    }
+  };
+  counts();
+  el.querySelectorAll('[data-f]').forEach(inp => {
+    inp.addEventListener('input', counts);
+    inp.addEventListener('change', async () => {
+      err.textContent = '';
+      try { sb = await api(`/api/storyboards/${sb.id}/shots/${id}`, jsonOpts('PATCH', { [inp.dataset.f]: inp.value })); renderBoardKeepScroll(); }
+      catch (e) { err.textContent = e.message; }
+    });
+  });
+  el.querySelectorAll('[data-a]').forEach(btn => btn.addEventListener('click', async () => {
+    const a = btn.dataset.a; err.textContent = '';
+    try {
+      if (a === 'up' || a === 'down') {
+        const ids = sb.shots.map(s => s.id), i = ids.indexOf(id), j = a === 'up' ? i - 1 : i + 1;
+        [ids[i], ids[j]] = [ids[j], ids[i]];
+        sb = await api(`/api/storyboards/${sb.id}/order`, jsonOpts('PUT', { shot_ids: ids }));
+      } else if (a === 'delete') {
+        if (!confirm('Delete this shot? The ad gets 5 s shorter.')) return;
+        sb = await api(`/api/storyboards/${sb.id}/shots/${id}`, { method:'DELETE' });
+      } else if (a === 'rethink') {
+        const hint = prompt('New idea for this shot. Any wish? (optional, e.g. "close-up of hands")', '');
+        if (hint === null) return;
+        el.classList.add('busy'); btn.textContent = 'Thinking…';
+        sb = await api(`/api/storyboards/${sb.id}/shots/${id}/rethink`, jsonOpts('POST', { hint }));
+      }
+      renderBoardKeepScroll();
+    } catch (e) { el.classList.remove('busy'); btn.textContent = a === 'rethink' ? '✨ New idea' : btn.textContent; err.textContent = e.message; }
+  }));
+}
+function renderBoardKeepScroll() { const y = scrollY; renderBoard(); scrollTo(0, y); }
+
+loadRecent();
+const m = location.hash.match(/sb=(\d+)/); if (m) openBoard(+m[1]);
+</script>
+</body>
+</html>

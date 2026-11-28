@@ -2,36 +2,25 @@
 import json
 import os
 import queue
-import secrets
 import threading
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
-from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel
 
 import shutil
 
-from . import brandkit, db, pipeline
+from . import brandkit, db, pipeline, stories
+from .auth import auth
 
 NUM_VARIANTS = int(os.environ.get("NUM_VARIANTS", "3"))
 MAX_JOBS_PER_DAY = int(os.environ.get("MAX_JOBS_PER_DAY", "20"))   # cost guard
-APP_USER = os.environ.get("APP_USER", "admin")
-APP_PASSWORD = os.environ.get("APP_PASSWORD", "")
 HERE = os.path.dirname(__file__)
 
 app = FastAPI(title="AdGen")
-security = HTTPBasic()
-
-
-def auth(creds: HTTPBasicCredentials = Depends(security)):
-    ok_user = secrets.compare_digest(creds.username.encode(), APP_USER.encode())
-    ok_pass = bool(APP_PASSWORD) and secrets.compare_digest(creds.password.encode(), APP_PASSWORD.encode())
-    if not (ok_user and ok_pass):
-        raise HTTPException(401, "Unauthorized", headers={"WWW-Authenticate": "Basic"})
-    return creds.username
+app.include_router(stories.router)
 
 
 TEMPLATE_WORKERS = int(os.environ.get("TEMPLATE_WORKERS", "1"))  # template variants rendered at once (RAM!)
@@ -55,6 +44,7 @@ def startup():
     # jobs cut off by a restart can't resume mid-way; waiting jobs are picked up again in order
     db.run("UPDATE jobs SET status='error', error='Interrupted by a server restart, please start again' "
            "WHERE status IN ('planning', 'generating')")
+    stories.recover_after_restart()
     for row in db.q("SELECT id FROM jobs WHERE status='queued' ORDER BY id"):
         JOB_QUEUE.put(row["id"])
     threading.Thread(target=_job_worker, daemon=True, name="job-worker").start()

@@ -38,6 +38,49 @@ CREATE TABLE IF NOT EXISTS brands (
     name TEXT PRIMARY KEY,
     notes TEXT NOT NULL DEFAULT ''           -- free-text profile, e.g. "always calm, gold, logo bottom right"
 );
+-- v2 story ads. client_id is 'admin' until Day 6 (accounts); every query already filters by it.
+CREATE TABLE IF NOT EXISTS storyboards (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    client_id TEXT NOT NULL DEFAULT 'admin',
+    brand TEXT NOT NULL,
+    kit_id TEXT,
+    brief TEXT NOT NULL DEFAULT '',          -- optional words from the client ("Black Friday", "Neu")
+    lang TEXT NOT NULL DEFAULT 'de',
+    total_s INTEGER NOT NULL DEFAULT 30,     -- 15 / 30 / 45 = 3 / 6 / 9 shots of 5 s
+    category TEXT,
+    title TEXT,
+    product_json TEXT NOT NULL DEFAULT '{}', -- product facts snapshot (name, price, description, ...)
+    images_json TEXT NOT NULL DEFAULT '[]',  -- [{file, alt, source_url}] copied into the storyboard folder
+    packshot TEXT,                           -- file name of the main product image
+    status TEXT NOT NULL DEFAULT 'drafting', -- drafting | draft | approved | error  (Day 2+: rendering | done)
+    error TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS shots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    storyboard_id INTEGER NOT NULL,
+    client_id TEXT NOT NULL DEFAULT 'admin',
+    idx INTEGER NOT NULL,
+    duration_s REAL NOT NULL DEFAULT 5,
+    kind TEXT NOT NULL,                      -- story | product | endcard
+    prompt TEXT NOT NULL DEFAULT '',         -- English, for the video model
+    camera TEXT NOT NULL DEFAULT 'static',   -- push-in | orbit | top-down | macro | handheld | static
+    reference_image TEXT,                    -- file name in the storyboard folder, or NULL
+    caption TEXT NOT NULL DEFAULT '',        -- client language, max 6 words
+    voiceover TEXT NOT NULL DEFAULT '',      -- client language, one sentence
+    status TEXT NOT NULL DEFAULT 'idea',     -- idea | queued | rendering | done | error
+    clip_path TEXT,
+    error TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS shots_by_board ON shots(storyboard_id, idx);
+CREATE TABLE IF NOT EXISTS usage (           -- counted actions for daily limits (and per-client usage later)
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    client_id TEXT NOT NULL DEFAULT 'admin',
+    kind TEXT NOT NULL,                      -- storyboard | rethink
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 """
 
 
@@ -83,6 +126,20 @@ def run(sql, args=()):
 
 def jobs_today():
     return q("SELECT COUNT(*) AS n FROM jobs WHERE date(created_at) = date('now')")[0]["n"]
+
+
+def count_usage_today(kinds, client_id=None):
+    marks = ",".join("?" * len(kinds))
+    sql = f"SELECT COUNT(*) AS n FROM usage WHERE kind IN ({marks}) AND date(created_at) = date('now')"
+    args = list(kinds)
+    if client_id:
+        sql += " AND client_id = ?"
+        args.append(client_id)
+    return q(sql, args)[0]["n"]
+
+
+def add_usage(kind, client_id):
+    run("INSERT INTO usage(client_id, kind) VALUES(?, ?)", (client_id, kind))
 
 
 def brand_notes(brand):

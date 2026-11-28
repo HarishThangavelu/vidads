@@ -4,6 +4,7 @@ Polite by design: honest User-Agent, robots.txt is checked and respected for eve
 fetch the page the client gave us plus its images and logo. No bypassing of bot protection: if the shop
 blocks us, we say so and the user uploads photos instead.
 """
+import html
 import io
 import ipaddress
 import json
@@ -25,8 +26,8 @@ TIMEOUT = 15
 MAX_PAGE = 5 * 1024 * 1024
 MAX_IMAGE = 12 * 1024 * 1024
 MIN_SIDE = 300
-MAX_IMAGES = 5
-MAX_CANDIDATES = 10
+MAX_IMAGES = 12                                   # whole gallery (story ads use several images)
+MAX_CANDIDATES = 16
 Image.MAX_IMAGE_PIXELS = 40_000_000               # decompression-bomb guard (2 GB server)
 
 
@@ -156,6 +157,86 @@ def _images_of(v):
     if isinstance(v, list):
         return [u for x in v for u in _images_of(x)]
     return []
+
+
+def _ld_image_alts(v):
+    """{url: caption/name} for JSON-LD ImageObjects (plain URL strings have no alt)."""
+    out = {}
+    for x in (v if isinstance(v, list) else [v]):
+        if isinstance(x, dict):
+            u = x.get("contentUrl") or x.get("url")
+            alt = _s(x.get("caption")) or _s(x.get("name")) or _s(x.get("description"))
+            if isinstance(u, str) and alt:
+                out[u] = alt
+    return out
+
+
+# product-gallery containers of common shop systems. Only these, never every <img> on the page:
+# product pages also show related products, which must not end up in this product's ad.
+_GALLERY_SELECTORS = (
+    ".woocommerce-product-gallery__image",                     # WooCommerce
+    ".product__media-item", ".product__media", ".product-single__media",   # Shopify themes
+    ".product-gallery__image", ".product-gallery img", ".product-images img",
+    "[data-zoom-image]", "[data-large_image]",
+    ".product-image-gallery img", ".gallery-placeholder img",  # Magento
+    ".product-detail-media img", ".gallery-slider-image",      # Shopware
+)
+
+
+def _largest_src(img):
+    """Biggest URL an <img>/<a> offers: data-large_image / zoom attributes, srcset, then src."""
+    for k in ("data-large_image", "data-zoom-image", "data-full", "data-src-large", "data-zoom"):
+        if img.get(k) and not img[k].startswith("data:"):
+            return img[k]
+    best, best_w = None, -1
+    for k in ("srcset", "data-srcset"):
+        for part in (img.get(k) or "").split(","):
+            bits = part.strip().split()
+            if not bits or bits[0].startswith("data:"):
+                continue
+            w = int(bits[1][:-1]) if len(bits) > 1 and bits[1].endswith("w") and bits[1][:-1].isdigit() else 0
+            if w > best_w:
+                best, best_w = bits[0], w
+    if best:
+        return best
+    for k in ("data-src", "src", "href"):
+        v = img.get(k)
+        if v and not v.startswith("data:") and (k != "href" or re.search(r"\.(jpe?g|png|webp)(\?|$)", v, re.I)):
+            return v
+    return None
+
+
+def _gallery_images(soup):
+    """[(url, alt)] from the product gallery markup, in page order."""
+    out = []
+    for sel in _GALLERY_SELECTORS:
+        for el in soup.select(sel):
+            img = el if el.name in ("img", "a") else (el.find("img") or el.find("a"))
+            a = el if el.name == "a" else el.find("a")
+            src = None
+            if img is not None:
+                src = _largest_src(img)
+            if a is not None and a.get("href") and re.search(r"\.(jpe?g|png|webp)(\?|$)", a["href"], re.I):
+                src = a["href"] if not (img is not None and img.get("data-large_image")) else src
+            if src:
+                alt = (img.get("alt") or img.get("title") or "").strip() if img is not None else ""
+                out.append((src, alt))
+        if len(out) >= 2:                  # first selector that finds a real gallery wins
+            break
+    return out
+
+
+_SIZE_SUFFIX = re.compile(r"(-\d{2,4}x\d{2,4}|_\d{2,4}x\d{0,4}|@\dx)(?=\.\w{3,4}$)", re.I)
+
+
+def _image_key(u):
+    """Same image in different sizes -> same key (WordPress '-1024x1024', Shopify '_600x', ?width=)."""
+    p = urlsplit(u)
+    return (p.netloc.lower(), _SIZE_SUFFIX.sub("", p.path).lower())
+
+
+def _sized(u):
+    return bool(_SIZE_SUFFIX.search(urlsplit(u).path)) or "width=" in urlsplit(u).query
 
 
 def _offer(product):
@@ -316,7 +397,7 @@ def _s(v):
         v = v.get("@value") or v.get("name")
     if isinstance(v, (int, float)) and not isinstance(v, bool):
         return str(v)
-    return v.strip() if isinstance(v, str) else None
+    return html.unescape(v).strip() if isinstance(v, str) else None   # JSON-LD often has "&amp;"
 
 
 def _save(img, path_no_ext):
@@ -378,44 +459,54 @@ def from_product_url(url, out_dir):
                 break
         category = " > ".join(x for x in [_s(product.get("category"))] + crumbs[:-1] if x)[:200] or None
 
-        # ---- product images: JSON-LD first, then og:image / twitter:image / image_src
-        cands = _images_of(product.get("image"))
-        cands += [x for x in (_meta(soup, "og:image", "og:image:secure_url"), _meta(soup, "twitter:image")) if x]
+        # ---- product images: JSON-LD + the product gallery markup, then og:image / twitter:image / image_src
+        alts = _ld_image_alts(product.get("image"))
+        cands = [(u, alts.get(u, "")) for u in _images_of(product.get("image"))]
+        cands += _gallery_images(soup)
+        cands += [(x, "") for x in (_meta(soup, "og:image", "og:image:secure_url"), _meta(soup, "twitter:image")) if x]
         link = soup.find("link", rel=lambda r_: r_ and "image_src" in r_)
         if link and link.get("href"):
-            cands.append(link["href"])
-        seen, urls = set(), []
-        for c in cands:
+            cands.append((link["href"], ""))
+        by_key, order = {}, []                    # one entry per image; the unsized (biggest) URL wins
+        for c, alt in cands:
             u = urljoin(base, c.strip())
-            if u not in seen and u.startswith("http"):
-                seen.add(u)
-                urls.append(u)
+            if not u.startswith("http"):
+                continue
+            k = _image_key(u)
+            if k not in by_key:
+                by_key[k] = [u, alt]
+                order.append(k)
+            else:
+                if _sized(by_key[k][0]) and not _sized(u):
+                    by_key[k][0] = u
+                by_key[k][1] = by_key[k][1] or alt
+        urls = [by_key[k] for k in order]
 
+        # each image is saved to disk right away: never more than one decoded bitmap in RAM (2 GB server)
         os.makedirs(out_dir, exist_ok=True)
-        imgs = []
-        for order, u in enumerate(urls[:MAX_CANDIDATES]):
+        images = []
+        for u, alt in urls[:MAX_CANDIDATES]:
+            if len(images) >= MAX_IMAGES:
+                break
             try:
                 ir = f.get(u, MAX_IMAGE)
                 if ir.status_code != 200:
                     continue
                 img = _open_image(ir.content)
+                del ir
             except Exception as e:                 # robots-disallowed, not an image, too big, ...
                 print(f"[brandkit] skip image {u[:120]}: {e}", flush=True)
                 continue
             if min(img.size) < MIN_SIDE:
                 continue
-            imgs.append((img.width * img.height, order, u, img))
-        imgs.sort(key=lambda x: (-x[0], x[1]))                    # largest first, page order on ties
-        images = []
-        for i, (_, _, u, img) in enumerate(imgs[:MAX_IMAGES]):
             try:
                 path = _save(img, os.path.join(out_dir, f"img_{len(images)}"))
             except Exception as e:
                 print(f"[brandkit] could not save image {u[:120]}: {e}", flush=True)
                 continue
             images.append({"source_url": u, "file": os.path.basename(path), "width": img.width,
-                           "height": img.height})
-        del imgs
+                           "height": img.height, "alt": (alt or "")[:200]})
+            del img
 
         # ---- logo + colours
         logo_img, logo_url, logo_file = None, None, None
