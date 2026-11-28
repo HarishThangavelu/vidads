@@ -46,6 +46,11 @@
   .shot { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:14px; display:grid; gap:12px; grid-template-columns:120px 1fr; }
   .shot .ref { width:120px; height:150px; background:#0c0e12; border-radius:10px; display:flex; align-items:center; justify-content:center; overflow:hidden; color:var(--muted); font-size:12px; text-align:center; padding:6px; }
   .shot .ref img { width:100%; height:100%; object-fit:contain; background:#fff; border-radius:6px; }
+  .shot .ref video { width:100%; height:100%; object-fit:cover; border-radius:6px; background:#000; }
+  .result { grid-template-columns:minmax(220px,320px) 1fr; align-items:start; }
+  .result video { width:100%; aspect-ratio:9/16; background:#000; border-radius:10px; }
+  .dl { display:inline-block; text-align:center; background:#0c0e12; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:9px 12px; font-weight:600; text-decoration:none; }
+  .dl:hover { border-color:var(--accent); }
   .shot .body { display:grid; gap:8px; min-width:0; }
   .shot .top { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
   .shot .top strong { margin-right:4px; }
@@ -57,13 +62,13 @@
   .script { font-size:15px; line-height:1.6; color:var(--text); background:#0c0e12; border-radius:10px; padding:12px 14px; }
   .end { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
   .end img { height:40px; max-width:120px; object-fit:contain; background:#fff; border-radius:6px; padding:3px; }
-  @media (max-width:640px) { .shot { grid-template-columns:1fr; } .shot .ref { width:100%; height:180px; } .shot .grid2 { grid-template-columns:1fr; } }
+  @media (max-width:640px) { .result { grid-template-columns:1fr; } .shot { grid-template-columns:1fr; } .shot .ref { width:100%; height:180px; } .shot .grid2 { grid-template-columns:1fr; } }
 </style>
 </head>
 <body>
 <main>
   <h1>Ad<span>Gen</span> story ad</h1>
-  <p class="sub">Product page → AI storyboard of 5-second shots → you review it → video. Nothing is rendered before you approve.</p>
+  <p class="sub">Product page → AI storyboard of 5-second shots → you review it → 15–45 s video. Nothing is rendered before you approve.</p>
   <p class="nav"><a href="/">← Quick ads (5–10 s)</a></p>
 
   <form id="f">
@@ -175,10 +180,15 @@ async function openBoard(id) {
   clearTimeout(pollTimer);
   location.hash = 'sb=' + id;
   try { sb = await api('/api/storyboards/' + id); } catch (e) { $('#board').hidden = false; $('#board').innerHTML = `<div class="err">${esc(e.message)}</div>`; return; }
-  renderBoard();
-  if (sb.status === 'drafting') pollTimer = setTimeout(() => openBoard(id), 3000);
+  const key = sb.id + '|' + sb.status + '|' + (sb.progress || '') + '|' + sb.shots.map(s => s.status).join(',');
+  if (key !== lastKey) { lastKey = key; sb.status === 'drafting' || !$('#board').innerHTML ? renderBoard() : renderBoardKeepScroll(); }
+  if (BUSY.includes(sb.status)) pollTimer = setTimeout(() => openBoard(id), 3000);
   else loadRecent();
 }
+let lastKey = '';
+const BUSY = ['drafting', 'approved', 'rendering'];
+const EDITABLE = ['draft', 'done', 'render_error'];
+const SHOT_STATUS = { idea:'', queued:'queued', rendering:'⏳ rendering', done:'✓ ready', error:'✗ failed' };
 
 function imgUrl(file) { const im = sb.images.find(i => i.file === file); return im ? im.url : null; }
 function imgNo(file) { return sb.images.findIndex(i => i.file === file) + 1; }
@@ -188,51 +198,72 @@ function renderBoard() {
   if (sb.status === 'drafting') { b.innerHTML = `<div class="panel"><h2>Writing the storyboard…</h2><span class="hint">The director is looking at ${sb.images.length} image(s) and the product page (about 20–60 s).</span></div>`; if (!b.dataset.scrolled) { b.dataset.scrolled = 1; b.scrollIntoView({behavior:'smooth'}); } return; }
   if (sb.status === 'error') { b.innerHTML = `<div class="panel"><h2>Storyboard failed</h2><span class="err">${esc(sb.error)}</span></div>`; return; }
   delete b.dataset.scrolled;
-  const editable = ['draft', 'approved'].includes(sb.status);
+  const editable = EDITABLE.includes(sb.status);
+  const busy = ['approved', 'rendering'].includes(sb.status);
   const last = sb.shots.length - 1;
+  const statusTag = { draft:'<span class="tag">draft</span>', approved:'<span class="tag product">in queue</span>',
+    rendering:'<span class="tag product">rendering</span>', done:'<span class="tag endcard">video ready</span>',
+    render_error:'<span class="tag" style="color:var(--err);border-color:var(--err)">render failed</span>' }[sb.status] || '';
+  const video = sb.video_url ? `<div class="panel result">
+      <video src="${esc(sb.video_url)}" controls playsinline></video>
+      <div style="display:grid;gap:10px;align-content:start">
+        <strong>${sb.out_of_date ? 'Last video (out of date: the storyboard changed since)' : 'Your story ad'}</strong>
+        <a class="dl" href="${esc(sb.video_url)}&download=1">⬇ Download 9:16</a>
+        ${sb.square_url ? `<a class="dl" href="${esc(sb.square_url)}&download=1">⬇ Download 1:1</a>` : ''}
+        ${sb.shot_provider === 'placeholder' ? '<span class="hint">Preview quality: shots are made from your photos with camera motion. Real AI video shots come with the video engine.</span>' : ''}
+        ${sb.status === 'done' ? '<span class="hint">Not happy with one shot? Use ↻ Redo shot on it: only that shot is made again.</span>' : ''}
+      </div></div>` : '';
   b.innerHTML = `
     <div class="bhead"><div><h2>${esc(sb.title || 'Storyboard')} <span class="hint">#${sb.id}</span></h2>
       <span class="hint">${esc(sb.product.name || sb.brand)} · ${sb.total_s} s · ${sb.shots.length} shots${sb.category ? ' · ' + esc(sb.category.replace('_', ' ')) : ''}</span></div>
-      <div>${sb.status === 'approved' ? '<span class="tag endcard">approved</span>' : '<span class="tag">draft</span>'}</div></div>
+      <div>${statusTag}</div></div>
+    ${busy ? `<div class="panel"><strong>⏳ ${esc(sb.progress || 'Working…')}</strong><span class="hint">A 30 s video takes about 2–4 minutes. You can leave this page; it keeps going.</span></div>` : ''}
+    ${video}
+    ${sb.status === 'render_error' ? `<div class="err">Video failed: ${esc(sb.error)}. Fix the shot or press "Make video" again (finished shots are kept).</div>` : ''}
     ${sb.warnings.map(w => `<div class="warn">⚠ ${esc(w)}</div>`).join('')}
     <div class="shots">${sb.shots.map((s, i) => shotCard(s, i, last, editable)).join('')}</div>
     <div class="panel"><strong>Voiceover script</strong><div class="script">${sb.shots.map(s => esc(s.voiceover)).filter(Boolean).join(' ')}</div>
       <span class="hint">${words(sb.shots.map(s => s.voiceover).join(' '))} words, about ${Math.round(words(sb.shots.map(s => s.voiceover).join(' ')) / 2.6)} s spoken for ${sb.total_s} s of video.</span></div>
-    <div class="panel">
-      ${sb.status === 'approved'
-        ? `<strong>Approved ✓</strong><span class="hint">The storyboard is locked in for rendering. Video rendering is being connected next (Day 2); editing a shot sets it back to draft.</span>`
-        : `<button id="approve">Make video</button><span class="hint">Approving starts the (paid) video work. Check captions and voiceover first.</span>`}
-    </div>`;
+    ${['draft', 'render_error'].includes(sb.status) ? `<div class="panel">
+      <label style="flex-direction:row;align-items:center;gap:8px"><input type="checkbox" id="square" ${sb.want_square ? 'checked' : ''}> Also make a 1:1 version (feed posts)</label>
+      <button id="approve">${sb.video_url ? 'Update video' : 'Make video'}</button>
+      <span class="hint">${sb.video_url ? 'Only shots whose picture changed are made again; text and voice changes just need a new cut.' : 'Approving starts the video work. Check captions and voiceover first.'}</span>
+    </div>` : ''}`;
   if (!editable) return;
   b.querySelectorAll('.shot').forEach(el => wireShot(el));
+  if (sb.status === 'done') b.querySelectorAll('.shot [data-f]').forEach(inp => inp.title = 'Editing makes the video out of date; press "Update video" afterwards.');
   const ap = $('#approve');
   if (ap) ap.addEventListener('click', async () => {
     ap.disabled = true;
-    try { sb = await api(`/api/storyboards/${sb.id}/approve`, { method:'POST' }); renderBoard(); }
+    try { sb = await api(`/api/storyboards/${sb.id}/approve`, jsonOpts('POST', { square: $('#square').checked }));
+          openBoard(sb.id); }
     catch (e) { ap.disabled = false; alert(e.message); }
   });
 }
 
 function shotCard(s, i, last, editable) {
-  const ref = s.reference_image ? `<img src="${esc(imgUrl(s.reference_image))}" alt="">` : (s.kind === 'endcard' ? '' : 'no reference image<br>(text → video)');
+  const ref = s.clip_url ? `<video src="${esc(s.clip_url)}" muted loop playsinline autoplay></video>`
+    : s.reference_image ? `<img src="${esc(imgUrl(s.reference_image))}" alt="">` : (s.kind === 'endcard' ? '' : 'no reference image<br>(text → video)');
   const dis = editable ? '' : 'disabled';
+  const st = SHOT_STATUS[s.status] ? `<span class="tag">${SHOT_STATUS[s.status]}</span>` : '';
+  const redo = ['done', 'render_error'].includes(sb.status) ? `<button type="button" class="ghost" data-a="redo">↻ Redo shot</button>` : '';
   if (s.kind === 'endcard') return `
     <div class="shot" data-id="${s.id}">
       <div class="ref">${ref}</div>
       <div class="body">
-        <div class="top"><strong>${i + 1}. End card</strong><span class="tag endcard">${s.duration_s} s</span><span class="hint">made by us: packshot + logo + price + call to action</span></div>
+        <div class="top"><strong>${i + 1}. End card</strong><span class="tag endcard">${s.duration_s} s</span><span class="hint">made by us: packshot + logo + price + call to action</span>${st}</div>
         <div class="end">${sb.logo_url ? `<img src="${esc(sb.logo_url)}" alt="logo">` : ''}${sb.product.price_text ? `<strong>${esc(sb.product.price_text)}</strong>` : '<span class="hint">no price</span>'}</div>
         <div class="grid2">
           <label>Call to action (on screen) <span class="count" data-for="caption"></span><input data-f="caption" value="${esc(s.caption)}" ${dis}></label>
           <label>Voiceover <span class="count" data-for="voiceover"></span><textarea data-f="voiceover" rows="2" ${dis}>${esc(s.voiceover)}</textarea></label>
         </div>
-        <div class="tools"><button type="button" class="ghost" data-a="rethink" ${dis}>✨ New idea</button><span class="err" data-err></span></div>
+        <div class="tools"><button type="button" class="ghost" data-a="rethink" ${dis}>✨ New idea</button>${redo}<span class="err" data-err></span></div>
       </div></div>`;
   return `
     <div class="shot" data-id="${s.id}">
       <div class="ref">${ref}</div>
       <div class="body">
-        <div class="top"><strong>${i + 1}.</strong><span class="tag ${s.kind}">${KIND[s.kind]}</span><span class="tag">${s.duration_s} s</span>
+        <div class="top"><strong>${i + 1}.</strong><span class="tag ${s.kind}">${KIND[s.kind]}</span><span class="tag">${s.duration_s} s</span>${st}
           <select data-f="camera" ${dis}>${sb.cameras.map(c => `<option ${c === s.camera ? 'selected' : ''}>${c}</option>`).join('')}</select>
           <select data-f="reference_image" ${dis}>${s.kind === 'product' ? '' : `<option value="">no image</option>`}
             ${sb.images.map((im, k) => `<option value="${esc(im.file)}" ${im.file === s.reference_image ? 'selected' : ''}>image ${k + 1}${im.file === sb.packshot ? ' ★ packshot' : ''}</option>`).join('')}</select></div>
@@ -246,7 +277,7 @@ function shotCard(s, i, last, editable) {
           <button type="button" class="ghost" data-a="down" ${i >= last - 1 ? 'disabled' : dis}>↓</button>
           <button type="button" class="ghost" data-a="rethink" ${dis}>✨ New idea</button>
           <button type="button" class="ghost" data-a="delete" ${dis}>🗑 Delete</button>
-          <span class="err" data-err></span></div>
+          ${redo}<span class="err" data-err></span></div>
       </div></div>`;
 }
 
@@ -254,7 +285,7 @@ function wireShot(el) {
   const id = +el.dataset.id;
   const err = el.querySelector('[data-err]');
   const counts = () => {
-    for (const [f, max] of [['caption', 6], ['voiceover', 14]]) {
+    for (const [f, max] of [['caption', 6], ['voiceover', 11]]) {
       const inp = el.querySelector(`[data-f=${f}]`), c = el.querySelector(`[data-for=${f}]`);
       if (inp && c) { const n = words(inp.value); c.textContent = `${n}/${max} words`; c.classList.toggle('bad', n > max); }
     }
@@ -278,6 +309,10 @@ function wireShot(el) {
       } else if (a === 'delete') {
         if (!confirm('Delete this shot? The ad gets 5 s shorter.')) return;
         sb = await api(`/api/storyboards/${sb.id}/shots/${id}`, { method:'DELETE' });
+      } else if (a === 'redo') {
+        if (!confirm('Make this shot again (a new take)? All other shots are kept.')) return;
+        sb = await api(`/api/storyboards/${sb.id}/shots/${id}/redo`, { method:'POST' });
+        openBoard(sb.id); return;
       } else if (a === 'rethink') {
         const hint = prompt('New idea for this shot. Any wish? (optional, e.g. "close-up of hands")', '');
         if (hint === null) return;

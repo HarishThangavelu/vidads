@@ -1,7 +1,6 @@
 """AdGen web app: upload photo + 3-4 words, get finished vertical video ads."""
 import json
 import os
-import queue
 import threading
 import traceback
 from concurrent.futures import ThreadPoolExecutor
@@ -12,7 +11,7 @@ from pydantic import BaseModel
 
 import shutil
 
-from . import brandkit, db, pipeline, stories
+from . import brandkit, db, pipeline, stories, workqueue
 from .auth import auth
 
 NUM_VARIANTS = int(os.environ.get("NUM_VARIANTS", "3"))
@@ -24,14 +23,17 @@ app.include_router(stories.router)
 
 
 TEMPLATE_WORKERS = int(os.environ.get("TEMPLATE_WORKERS", "1"))  # template variants rendered at once (RAM!)
-JOB_QUEUE: "queue.Queue[int]" = queue.Queue()                    # ONE worker: max 1 job running server-wide
+JOB_QUEUE = workqueue.JOB_QUEUE                                  # ONE worker: max 1 job running server-wide
 
 
 def _job_worker():
     while True:
-        job_id = JOB_QUEUE.get()
+        item = JOB_QUEUE.get()
         try:
-            run_job(job_id)
+            if isinstance(item, tuple) and item[0] == "story":
+                stories.render_storyboard(item[1])
+            else:
+                run_job(item)
         except Exception:
             traceback.print_exc()
         finally:
@@ -44,9 +46,9 @@ def startup():
     # jobs cut off by a restart can't resume mid-way; waiting jobs are picked up again in order
     db.run("UPDATE jobs SET status='error', error='Interrupted by a server restart, please start again' "
            "WHERE status IN ('planning', 'generating')")
-    stories.recover_after_restart()
     for row in db.q("SELECT id FROM jobs WHERE status='queued' ORDER BY id"):
         JOB_QUEUE.put(row["id"])
+    stories.recover_after_restart()       # story renders resume: finished shots are kept
     threading.Thread(target=_job_worker, daemon=True, name="job-worker").start()
 
 

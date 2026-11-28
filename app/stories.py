@@ -1,7 +1,11 @@
-"""v2 story ads, Day 1: create a storyboard from chosen images, review/edit it, approve it.
+"""v2 story ads: create a storyboard from chosen images, review/edit it, approve it, render it.
 
 Nothing expensive runs before approval: creating a storyboard is one LLM call (the director), each
-"new idea" for a shot is one more. Both count against MAX_STORYBOARDS_PER_DAY. Rendering comes on Day 2.
+"new idea" for a shot is one more. Both count against MAX_STORYBOARDS_PER_DAY.
+"Make video" (approve) and "redo shot" put the storyboard into the ONE render queue (workqueue); they count
+against MAX_STORY_RENDERS_PER_DAY. Rendering only makes shots that have no up-to-date clip, then stitches.
+
+Statuses: drafting -> draft -> approved (queued) -> rendering -> done | render_error ; error = director failed.
 """
 import io
 import json
@@ -16,15 +20,17 @@ from fastapi.responses import FileResponse, HTMLResponse
 from PIL import Image
 from pydantic import BaseModel
 
-from . import db, director
+from . import db, director, editor, pipeline, templates, workqueue
 from .auth import auth, current_client
 
 MAX_STORYBOARDS_PER_DAY = int(os.environ.get("MAX_STORYBOARDS_PER_DAY", "30"))  # director calls per day
+MAX_STORY_RENDERS_PER_DAY = int(os.environ.get("MAX_STORY_RENDERS_PER_DAY", "20"))  # make video + redo shot
+SHOT_PROVIDER = os.environ.get("SHOT_PROVIDER", "placeholder")                    # placeholder | wan (Day 4)
 MAX_IMAGES = 12
 MAX_UPLOAD = 10 * 1024 * 1024
 HERE = os.path.dirname(__file__)
 IMG_RE = re.compile(r"^img_\d{2}\.(jpg|png)$")
-EDITABLE = ("draft", "approved")
+EDITABLE = ("draft", "done", "render_error")
 
 router = APIRouter()
 DIRECTOR_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="director")  # LLM only, not the render queue
@@ -39,6 +45,17 @@ def board_dir(sb_id):
 def recover_after_restart():
     db.run("UPDATE storyboards SET status='error', error='Interrupted by a server restart, please start again' "
            "WHERE status='drafting'")
+    # renders resume where they stopped: finished shots keep their clips
+    db.run("UPDATE shots SET status='idea' WHERE status IN ('rendering', 'queued')")
+    for r in db.q("SELECT id FROM storyboards WHERE status IN ('approved', 'rendering') ORDER BY id"):
+        db.run("UPDATE storyboards SET status='approved', progress='Waiting in the queue…' WHERE id=?", (r["id"],))
+        workqueue.JOB_QUEUE.put(("story", r["id"]))
+
+
+def _check_render_limit():
+    if db.count_usage_today(("render",)) >= MAX_STORY_RENDERS_PER_DAY:
+        raise HTTPException(429, f"Daily limit of {MAX_STORY_RENDERS_PER_DAY} story videos reached (cost guard). "
+                                 "Try again tomorrow.")
 
 
 def _check_limit():
@@ -222,11 +239,25 @@ def _public(sb, client):
         "packshot": sb["packshot"],
         "logo_url": base + "logo.png" if os.path.exists(os.path.join(board_dir(sb["id"]), "logo.png")) else None,
         "images": [{**im, "url": base + im["file"]} for im in images],
-        "shots": [{k: s[k] for k in ("id", "idx", "duration_s", "kind", "prompt", "camera", "reference_image",
-                                     "caption", "voiceover", "status")} for s in shots],
+        "shots": [{**{k: s[k] for k in ("id", "idx", "duration_s", "kind", "prompt", "camera", "reference_image",
+                                        "caption", "voiceover", "status", "error", "attempt")},
+                   "clip_url": (f"/api/storyboards/{sb['id']}/shots/{s['id']}/clip?v={s['attempt']}"
+                                if s["status"] == "done" and s["clip_path"] and os.path.exists(s["clip_path"])
+                                else None)} for s in shots],
         "warnings": _warnings(sb, shots) if sb["status"] in EDITABLE else [],
         "cameras": list(director.CAMERAS),
+        "progress": sb["progress"], "want_square": bool(sb["want_square"]),
+        "video_url": _vurl(sb, "video_path", ""), "square_url": _vurl(sb, "square_path", "&square=1"),
+        "out_of_date": bool(sb["video_path"]) and sb["status"] == "draft",
+        "shot_provider": SHOT_PROVIDER,
     }
+
+
+def _vurl(sb, col, extra):
+    p = sb[col]
+    if not p or not os.path.exists(p):
+        return None
+    return f"/api/storyboards/{sb['id']}/video?v={int(os.path.getmtime(p))}{extra}"
 
 
 @router.get("/api/storyboards")
@@ -264,8 +295,13 @@ def _editable(sb_id, client):
 
 
 def _touch(sb_id):
-    """Any edit after approval needs a new approval (nothing has been rendered yet on Day 1)."""
+    """Any edit sets the storyboard back to draft; an existing video stays viewable but is out of date."""
     db.run("UPDATE storyboards SET status='draft', updated_at=datetime('now') WHERE id=?", (sb_id,))
+
+
+def _stale(shot_id):
+    """The shot's picture changed: its clip must be made again (captions/voice only need a new stitch)."""
+    db.run("UPDATE shots SET status='idea' WHERE id=?", (shot_id,))
 
 
 class ShotEdit(BaseModel):
@@ -312,8 +348,11 @@ def edit_shot(sb_id: int, shot_id: int, body: ShotEdit, client=Depends(current_c
         if ref is None and shot["kind"] == "product":
             raise HTTPException(400, "A product shot needs a product image.")
         upd["reference_image"] = ref
-    if upd:
+    changed = {k for k, v in upd.items() if shot[k] != v}
+    if changed:
         db.run(f"UPDATE shots SET {', '.join(k + '=?' for k in upd)} WHERE id=?", (*upd.values(), shot_id))
+        if changed & {"prompt", "camera", "reference_image"} or (shot["kind"] == "endcard" and "caption" in changed):
+            _stale(shot_id)                    # the end card has its text baked in
         _touch(sb_id)
     return get_storyboard(sb_id, client)
 
@@ -377,16 +416,197 @@ def rethink(sb_id: int, shot_id: int, body: Rethink, client=Depends(current_clie
         raise HTTPException(502, f"The director could not write a new idea ({type(e).__name__}). Try again.")
     db.run("UPDATE shots SET prompt=?, camera=?, reference_image=?, caption=?, voiceover=? WHERE id=?",
            (new["prompt"], new["camera"], new["reference_image"], new["caption"], new["voiceover"], shot_id))
+    _stale(shot_id)
     _touch(sb_id)
     return get_storyboard(sb_id, client)
 
 
+class Approve(BaseModel):
+    square: bool = False                     # also make a 1:1 version
+
+
 @router.post("/api/storyboards/{sb_id}/approve")
-def approve(sb_id: int, client=Depends(current_client)):
-    """'Make video'. Day 1: marks the storyboard approved. Day 2 queues the shots for rendering."""
-    _editable(sb_id, client)
+def approve(sb_id: int, body: Approve | None = None, client=Depends(current_client)):
+    """'Make video': queue the storyboard. Only shots without an up-to-date clip are rendered."""
+    sb = _editable(sb_id, client)
+    if sb["status"] == "done":
+        raise HTTPException(409, "The video is already up to date. Change something or use 'Redo shot'.")
     shots = _shots(sb_id, client)
     if not shots or shots[-1]["kind"] != "endcard" or len(shots) < 2:
         raise HTTPException(400, "The storyboard needs at least one shot and the end card last.")
-    db.run("UPDATE storyboards SET status='approved', updated_at=datetime('now') WHERE id=?", (sb_id,))
+    _check_render_limit()
+    _queue(sb_id, client, (body or Approve()).square)
     return get_storyboard(sb_id, client)
+
+
+def _queue(sb_id, client, square):
+    db.add_usage("render", client)
+    db.run("UPDATE storyboards SET status='approved', want_square=?, error=NULL, progress='Waiting in the queue…', "
+           "updated_at=datetime('now') WHERE id=?", (1 if square else 0, sb_id))
+    db.run("UPDATE shots SET status='queued' WHERE storyboard_id=? AND status IN ('idea', 'error')", (sb_id,))
+    workqueue.JOB_QUEUE.put(("story", sb_id))
+
+
+@router.post("/api/storyboards/{sb_id}/shots/{shot_id}/redo")
+def redo_shot(sb_id: int, shot_id: int, client=Depends(current_client)):
+    """Make one shot again (a new take), keep all others, then stitch again."""
+    sb = _board(sb_id, client)
+    if sb["status"] not in ("done", "render_error"):
+        raise HTTPException(409, "Redo works on a finished video. Use 'Make video' for a draft.")
+    _shot(sb_id, shot_id, client)
+    _check_render_limit()
+    db.run("UPDATE shots SET status='idea', attempt=attempt+1 WHERE id=?", (shot_id,))
+    _queue(sb_id, client, bool(sb["want_square"]))
+    return get_storyboard(sb_id, client)
+
+
+# ------------------------------------------------------------------ video files
+
+@router.get("/api/storyboards/{sb_id}/video")
+def storyboard_video(sb_id: int, square: int = 0, download: int = 0, client=Depends(current_client)):
+    sb = _board(sb_id, client)
+    p = sb["square_path" if square else "video_path"]
+    if not p or not os.path.exists(p):
+        raise HTTPException(404)
+    name = f"story_{sb_id}{'_1x1' if square else ''}.mp4"
+    return FileResponse(p, media_type="video/mp4", filename=name if download else None)
+
+
+@router.get("/api/storyboards/{sb_id}/shots/{shot_id}/clip")
+def shot_clip(sb_id: int, shot_id: int, client=Depends(current_client)):
+    s = _shot(sb_id, shot_id, client)
+    if not s["clip_path"] or not os.path.exists(s["clip_path"]):
+        raise HTTPException(404)
+    return FileResponse(s["clip_path"], media_type="video/mp4")
+
+
+# ------------------------------------------------------------------ rendering (runs in the ONE queue worker)
+
+def _set(sb_id, **kw):
+    db.run(f"UPDATE storyboards SET {', '.join(k + '=?' for k in kw)}, updated_at=datetime('now') WHERE id=?",
+           (*kw.values(), sb_id))
+
+
+def _packshot_cutout(sb, d):
+    """Packshot without background (cached per packshot). rembg is the RAM-heavy step: once per storyboard."""
+    stem = os.path.splitext(sb["packshot"])[0]
+    p = os.path.join(d, f"cut_{stem}.png")
+    if not os.path.exists(p):
+        with open(os.path.join(d, sb["packshot"]), "rb") as f:
+            png = pipeline.cutout(f.read())
+        with open(p, "wb") as f:
+            f.write(png)
+    return p
+
+
+def _make_shot(s, sb, images, product, cut, d, raw):
+    if SHOT_PROVIDER != "placeholder":
+        raise RuntimeError(f"SHOT_PROVIDER={SHOT_PROVIDER} is not connected yet (Day 4); use placeholder")
+    pack = sb["packshot"]
+    others = [im["file"] for im in images if im["file"] != pack]
+    dur = float(s["duration_s"])
+    ref = s["reference_image"] if s["reference_image"] in [im["file"] for im in images] else None
+    if s["kind"] == "endcard":
+        with open(cut, "rb") as f:
+            colors = (product.get("colors") or templates.colors_from_image(f.read())
+                      or pipeline.CATEGORY_COLORS.get(sb["category"] or "other", []))
+        logo = os.path.join(d, "logo.png")
+        look = pipeline.template_order(sb["category"] or "other", sb["brief"] or "")[0]
+        editor.endcard(cut, raw, s["caption"], product.get("name") or sb["title"], product.get("price_text"),
+                       colors, logo if os.path.exists(logo) else None, look, dur)
+    elif s["kind"] == "product":
+        backdrop = ref if ref and ref != pack else (others[s["idx"] % len(others)] if others else pack)
+        editor.product_shot(cut, os.path.join(d, backdrop), s["camera"], dur, raw, s["attempt"])
+    else:
+        if ref:
+            path, abstract = ref, False
+        elif others:
+            path, abstract = others[(s["idx"] + s["attempt"]) % len(others)], False
+        else:                                  # only the packshot: story shots must not show the product
+            path, abstract = pack, True
+        editor.story_shot(os.path.join(d, path), s["camera"], dur, raw, s["attempt"], abstract)
+
+
+def render_storyboard(sb_id):
+    rows = db.q("SELECT * FROM storyboards WHERE id=?", (sb_id,))
+    if not rows or rows[0]["status"] != "approved":
+        return                                 # edited or rendered meanwhile
+    sb, client = rows[0], rows[0]["client_id"]
+    d = board_dir(sb_id)
+    _set(sb_id, status="rendering", progress="Preparing…", error=None)
+    try:
+        images, product = json.loads(sb["images_json"]), json.loads(sb["product_json"])
+        shots = _shots(sb_id, client)
+        cut = _packshot_cutout(sb, d)
+        for k, s in enumerate(shots):
+            if s["status"] == "done" and s["clip_path"] and os.path.exists(s["clip_path"]):
+                continue
+            db.run("UPDATE shots SET status='rendering', error=NULL WHERE id=?", (s["id"],))
+            _set(sb_id, progress=f"Making shot {k + 1} of {len(shots)}…")
+            raw = os.path.join(d, f"raw_{s['id']}_{s['attempt']}.mp4")
+            try:
+                _make_shot(s, sb, images, product, cut, d, raw)
+            except Exception as e:
+                db.run("UPDATE shots SET status='error', error=? WHERE id=?", (str(e)[:300], s["id"]))
+                raise RuntimeError(f"Shot {k + 1}: {e}")
+            if s["clip_path"] and s["clip_path"] != raw and os.path.exists(s["clip_path"]):
+                os.remove(s["clip_path"])      # the old take of a redone shot
+            db.run("UPDATE shots SET status='done', clip_path=? WHERE id=?", (raw, s["id"]))
+
+        _set(sb_id, progress="Voiceover…")
+        shots = _shots(sb_id, client)
+        durs = [float(s["duration_s"]) for s in shots]
+        starts, total = editor.shot_starts(durs)
+        items, rate, voice_end = editor.voice_plan([s["voiceover"] for s in shots], starts, total, sb["lang"], d)
+        hold = round(min(1.5, max(0.0, voice_end + 0.35 - total)), 2)   # end card stays a bit longer if needed
+        if hold:
+            durs[-1] += hold
+            total += hold
+        tmp = [p for p, _ in items]
+
+        _set(sb_id, progress="Putting the shots together…")
+        finished = []
+        for s, dur in zip(shots, durs):        # finished shot (format + caption) is cached until clip/caption change
+            out = os.path.join(d, f"fin_{s['id']}.mp4")
+            cap = None if s["kind"] == "endcard" else s["caption"]
+            key = json.dumps([os.path.basename(s["clip_path"]), cap, dur, editor.XFADE])
+            key_path = out + ".key"
+            cached = os.path.exists(out) and os.path.exists(key_path) and open(key_path).read() == key
+            if not cached:
+                editor.finish_shot(s["clip_path"], out, dur, cap, d, s["id"])
+                with open(key_path, "w") as f:
+                    f.write(key)
+            finished.append(out)
+        silent = os.path.join(d, "silent.mp4")
+        tmp.append(silent)
+        editor.stitch(finished, durs, silent)
+
+        _set(sb_id, progress="Music and final mix…")
+        final_tmp = os.path.join(d, "story.tmp.mp4")
+        editor.mix_audio(silent, items, pipeline.pick_music(), final_tmp, total)
+        final = os.path.join(d, "story.mp4")
+        os.replace(final_tmp, final)
+        square = None
+        if sb["want_square"]:
+            _set(sb_id, progress="Making the 1:1 version…")
+            sq_tmp = os.path.join(d, "story_1x1.tmp.mp4")
+            editor.square_version(final, sq_tmp)
+            square = os.path.join(d, "story_1x1.mp4")
+            os.replace(sq_tmp, square)
+        keep = {os.path.basename(p) for p in finished} | {os.path.basename(s["clip_path"]) for s in shots}
+        keep |= {os.path.basename(p) + ".key" for p in finished}
+        for name in os.listdir(d):              # temp files + clips/finished shots of deleted or redone shots
+            if (name.startswith(("raw_", "fin_")) and name not in keep) or name.startswith(("vo_", "shade_", "cap_")):
+                os.remove(os.path.join(d, name))
+        for p in tmp:
+            if os.path.exists(p):
+                os.remove(p)
+        if not sb["want_square"]:
+            old_sq = os.path.join(d, "story_1x1.mp4")
+            if os.path.exists(old_sq):
+                os.remove(old_sq)
+        _set(sb_id, status="done", progress=None, video_path=final, square_path=square)
+        print(f"[story {sb_id}] done: {total:.1f}s (end card +{hold}s), fastest voice line {rate}%", flush=True)
+    except Exception as e:
+        traceback.print_exc()
+        _set(sb_id, status="render_error", progress=None, error=str(e)[:500])

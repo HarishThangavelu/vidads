@@ -26,7 +26,7 @@ LENGTHS = {15: 3, 30: 6, 45: 9}                     # total seconds -> number of
 CAMERAS = ("push-in", "orbit", "top-down", "macro", "handheld", "static")
 KINDS = ("story", "product", "endcard")
 MAX_CAPTION_WORDS = 6
-MAX_VOICE_WORDS = 14                                # ~5 s of German speech (Polly speaks ~2.5-3 words/s)
+MAX_VOICE_WORDS = 11                                # fits a 4.7 s slot (Polly German ~2.4 words/s)
 MAX_DIRECTOR_IMAGES = 8                             # images sent to the LLM (downscaled), RAM + tokens
 
 STORY_PLAYBOOK = """Story arcs per category (pick the one that fits, adapt it to the real product):
@@ -50,6 +50,9 @@ from your English prompt, then we stitch the shots, add captions, one voiceover 
 
 Rules:
 - First decide the product category, then tell a life-cycle or problem->solution story that fits it.
+- If the customer gives a brief (e.g. "Pizza-Abend", "Black Friday", "Neu"), the ad is about it: show it in at
+  least one shot (e.g. "Pizza-Abend" -> a shot of the dish being enjoyed at a pizza evening) and let the
+  captions and voiceover pick it up. Never invent discounts or prices; only use ones in the brief.
 - kind "story": a scene WITHOUT the product or its packaging. kind "product": the real product (packshot).
   kind "endcard": the last shot only, it is rendered by us (packshot + logo + price + call to action).
 - Use exactly ONE or TWO "product" shots, never more. In product shots the product stands still or moves very
@@ -76,6 +79,7 @@ Rules:
   Every line says something new: never repeat a phrase or opening word ("Entdecken Sie ...") from another line.
   The end card caption and voiceover are a clear call to action (e.g. order in the online shop), naming the
   product once.
+  Never speak prices, numbers or units in the voiceover (the end card shows the price); they take long to say.
 - Copy quality: natural, correct, idiomatic text. In German use proper compound words, correct capitalisation
   and umlauts, no anglicisms unless the customer used them. Never invent facts, prices, awards or health
   claims that are not in the product info (no medical promises, no country or region of origin unless the
