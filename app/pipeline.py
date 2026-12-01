@@ -202,6 +202,7 @@ def plan_ads(words, photo_bytes, photo_mime, lang, n, memory, _retry=True, produ
     if idea:
         user_text += (f"The customer's idea for this ad (follow it): {idea!r}\n"
                       "Never invent prices or discounts; only use the ones in the product info, badge or idea.\n")
+    user_text += "Prices: use them exactly as given, in the shop's own currency; never convert currencies or change amounts.\n"
     if product:
         info = {k: product.get(k) for k in ("name", "brand", "category", "price_text", "regular_price_text", "discount", "offer", "slogan", "description")
                 if product.get(k)}

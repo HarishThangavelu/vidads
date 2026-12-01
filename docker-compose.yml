@@ -6,7 +6,9 @@ services:
       - ./data:/data
     restart: unless-stopped
   renderer:                   # headless browser, last resort for brand-kit reading (JavaScript-only sites)
-    build: ./renderer
+    build:
+      context: .                # needs app/robots.py too
+      dockerfile: renderer/Dockerfile
     mem_limit: 600m           # hard cap: Chromium can never take the app down
     memswap_limit: 600m       # no swap for it either
     pids_limit: 200

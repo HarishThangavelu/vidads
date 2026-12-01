@@ -61,9 +61,13 @@
     <label>Length
       <select name="duration"><option value="5">5 seconds</option><option value="10">10 seconds</option></select></label>
     <div class="wide linkidea">
-      <label>Website or product link (optional): fills in products, prices, logo, colours and the current offer
-        <span class="linkrow"><input id="url" type="url" placeholder="https://shop.example.com/" autocomplete="off">
-        <button type="button" id="load">Load</button></span></label>
+      <div style="display:grid;gap:8px">
+        <label>Website or product link (optional): fills in products, prices, logo, colours and the current offer
+          <span class="linkrow"><input id="url" type="url" placeholder="https://shop.example.com/" autocomplete="off">
+          <button type="button" id="load">Load</button></span></label>
+        <label class="perm"><input type="checkbox" id="perm"> <span>This is my own website, or I have the owner's permission to read it automatically.
+          <span class="hint">Needed for sites that open on a login screen: the reader may then click “continue as guest” once (it never signs in).</span></span></label>
+      </div>
       <label>Your idea (optional)<textarea name="idea" rows="2" maxlength="400" placeholder="e.g. show the free delivery, cosy breakfast mood, for Black Friday"></textarea></label>
     </div>
     <div id="kit" hidden></div>

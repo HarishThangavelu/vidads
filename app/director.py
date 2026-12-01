@@ -55,6 +55,7 @@ Rules:
   and let the captions and voiceover pick it up. Never invent discounts or prices; only use the ones in the
   product info (price_text, regular_price_text, discount, offer) or in the idea. A current "offer" or a
   "slogan" from the product info may be used in captions or the voiceover.
+- Prices: use them exactly as given, in the shop's own currency; never convert currencies or change amounts.
 - kind "story": a scene WITHOUT the product or its packaging. kind "product": the real product (packshot).
   kind "endcard": the last shot only, it is rendered by us (packshot + logo + price + call to action).
 - Use exactly ONE or TWO "product" shots, never more. In product shots the product stands still or moves very

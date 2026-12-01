@@ -5,6 +5,8 @@ const Kit = (() => {
   const $ = s => document.querySelector(s);
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   let kit = null, picked = [], pack = null, o = {}, busy = false;
+  let q = '', page = 0;                       // product picker: search text, page number
+  const PER = 24;
 
   const css = `
   #kit { grid-column:1/-1; border:1px dashed var(--line); border-radius:10px; padding:14px; display:grid; gap:12px; }
@@ -31,6 +33,13 @@ const Kit = (() => {
   #kit .pic .star { position:absolute; top:4px; right:6px; font-size:18px; cursor:pointer; color:#bbb; text-shadow:0 0 3px #000; }
   #kit .pic.pack .star { color:var(--accent); }
   #kit .pic .tag { font-size:11px; color:var(--muted); text-align:center; }
+  #kit .find { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  #kit .find input { flex:1 1 220px; min-width:0; }
+  #kit .pager { display:flex; gap:10px; align-items:center; justify-content:center; font-size:14px; color:var(--muted); }
+  #kit .pager button { background:#0c0e12; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:6px 12px; font-size:14px; font-weight:600; }
+  #kit .pager button:disabled { opacity:.35; cursor:default; }
+  .perm { flex-direction:row !important; align-items:flex-start; gap:8px !important; font-size:13px !important; }
+  .perm input { margin-top:3px; }
   fieldset.details { border:1px solid var(--line); border-radius:10px; padding:14px; display:grid; gap:12px;
                      grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); margin:0; }
   fieldset.details legend { color:var(--muted); font-size:14px; padding:0 6px; }
@@ -46,6 +55,19 @@ const Kit = (() => {
     return j;
   }
   const post = (url, body) => api(url, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body) });
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+  // website reads run in the server's one work queue (never at the same time as a video render): poll the task
+  async function task(start, say) {
+    const { task_id } = await start;
+    for (;;) {
+      const t = await api(`/api/brandkit/task/${task_id}`);
+      if (t.status === 'done') return t.result;
+      if (t.status === 'error') throw new Error(t.error);
+      say(t.status === 'queued' ? `Waiting: the server is busy with ${t.waiting_for}. Reading starts right after…` : null);
+      await sleep(1500);
+    }
+  }
   const field = n => document.querySelector(`[name=${n}]`);
 
   // fill a field if it is empty or still holds what we filled in before (never overwrite what the user typed)
@@ -101,9 +123,9 @@ const Kit = (() => {
     const choosing = kit.products.length && kit.selected_index == null && !kit.selected;
     if (choosing) {
       h += `<div class="sel"><b>Pick the product for this ad</b> <span class="hint">${kit.products.length} found${kit.images.length ? ' · or use the website pictures below' : ''}</span></div>
-        <div class="prods">${kit.products.map(p => `<button type="button" class="prod" data-i="${p.i}">
-          <div class="ph">${p.thumb_url ? `<img src="${esc(p.thumb_url)}" alt="" loading="lazy">` : 'no picture'}</div>
-          <div class="nm">${esc(p.name)}</div><div>${priceHtml(p)}</div></button>`).join('')}</div>`;
+        <div class="find"><input type="search" id="kitq" placeholder="Search products…" value="${esc(q)}" autocomplete="off">
+          <span class="hint" id="kitcount"></span></div>
+        <div class="prods" id="kitprods"></div><div class="pager" id="kitpager"></div>`;
     } else if (kit.selected) {
       h += `<div class="sel"><b>${esc(kit.selected.name || 'Product')}</b> ${priceHtml(kit.selected)}
         ${kit.products.length ? '<a class="link" data-a="choose">choose another product</a>' : ''}</div>`;
@@ -123,7 +145,10 @@ const Kit = (() => {
       h += '<span class="err">No pictures found on that website: please upload photos.</span>';
     }
     box.innerHTML = h;
-    box.querySelectorAll('.prod').forEach(b => b.addEventListener('click', () => pick(+b.dataset.i)));
+    if (choosing) {
+      renderProducts();
+      box.querySelector('#kitq').addEventListener('input', e => { q = e.target.value; page = 0; renderProducts(); });
+    }
     const ch = box.querySelector('[data-a=choose]');
     if (ch) ch.addEventListener('click', () => { kit.selected = null; kit.selected_index = null; render(); });
     box.querySelectorAll('.pic').forEach(el => {
@@ -143,15 +168,40 @@ const Kit = (() => {
     });
   }
 
+  const norm = s => (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+
+  // only the grid and the pager are redrawn while searching, so the search box keeps its focus
+  function renderProducts() {
+    const words = norm(q).split(/\s+/).filter(Boolean);
+    const list = kit.products.filter(p => words.every(w => norm(p.name).includes(w)));
+    const pages = Math.max(1, Math.ceil(list.length / PER));
+    page = Math.min(page, pages - 1);
+    const shown = list.slice(page * PER, page * PER + PER);
+    $('#kitcount').textContent = words.length ? `${list.length} of ${kit.products.length} match` : '';
+    $('#kitprods').innerHTML = shown.length ? shown.map(p => `<button type="button" class="prod" data-i="${p.i}">
+        <div class="ph">${p.thumb_url ? `<img src="${esc(p.thumb_url)}" alt="" loading="lazy">` : 'no picture'}</div>
+        <div class="nm">${esc(p.name)}</div><div>${priceHtml(p)}</div></button>`).join('')
+      : '<span class="hint">No product matches that search.</span>';
+    $('#kitpager').innerHTML = pages > 1 ? `<button type="button" data-p="-1" ${page === 0 ? 'disabled' : ''}>‹ Back</button>
+        <span>Page ${page + 1} of ${pages}</span>
+        <button type="button" data-p="1" ${page >= pages - 1 ? 'disabled' : ''}>Next ›</button>` : '';
+    $('#kitprods').querySelectorAll('.prod').forEach(b => b.addEventListener('click', () => pick(+b.dataset.i)));
+    $('#kitpager').querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
+      page += +b.dataset.p; renderProducts(); $('#kitq').scrollIntoView({ block:'nearest', behavior:'smooth' }); }));
+  }
+
   async function load() {
     const url = $('#url').value.trim(); if (!url) { $('#url').focus(); return; }
     if (busy) return; busy = true;
     const btn = $('#load'); btn.disabled = true; btn.textContent = 'Loading…';
     $('#kit').hidden = false;
-    $('#kit').innerHTML = '<span class="hint">Reading the website: products, prices, logo, colours, current offer (up to a minute)…</span>';
+    const reading = '<span class="hint">Reading the website: products, prices, logo, colours, current offer (up to a minute)…</span>';
+    $('#kit').innerHTML = reading;
     try {
-      const b = field('brand');
-      kit = await post('/api/brandkit', { url, brand: (b && b.value.trim()) || null });
+      const b = field('brand'), perm = $('#perm');
+      kit = await task(post('/api/brandkit', { url, brand: (b && b.value.trim()) || null, permission: !!(perm && perm.checked) }),
+                       msg => { $('#kit').innerHTML = msg ? `<span class="hint">${esc(msg)}</span>` : reading; });
+      q = ''; page = 0;
       defaultPicks(); fill(); render();
     } catch (e) { kit = null; picked = []; pack = null; $('#kit').innerHTML = `<span class="err">${esc(e.message)}</span>`; }
     finally { btn.disabled = false; btn.textContent = 'Load'; busy = false; }
@@ -160,8 +210,13 @@ const Kit = (() => {
   async function pick(i) {
     if (busy) return; busy = true;
     const prev = kit;
-    $('#kit').innerHTML = `<span class="hint">Loading the pictures of “${esc(kit.products[i].name)}”…</span>`;
-    try { kit = await post(`/api/brandkit/${kit.kit_id}/pick`, { index: i }); defaultPicks(); fill(); }
+    const loading = `<span class="hint">Loading the pictures of “${esc(kit.products[i].name)}”…</span>`;
+    $('#kit').innerHTML = loading;
+    try {
+      kit = await task(post(`/api/brandkit/${kit.kit_id}/pick`, { index: i }),
+                       msg => { $('#kit').innerHTML = msg ? `<span class="hint">${esc(msg)}</span>` : loading; });
+      defaultPicks(); fill();
+    }
     catch (e) { kit = prev; alert(e.message); }
     finally { busy = false; render(); }
   }

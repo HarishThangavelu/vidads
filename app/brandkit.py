@@ -14,11 +14,12 @@ import shutil
 import socket
 import time
 import uuid
-from urllib import robotparser
 from urllib.parse import urljoin, urlsplit
 
 import httpx
 from PIL import Image
+
+from .robots import Robots
 
 USER_AGENT = "AdGenBot/0.1 (+https://ads.nexorg.in)"
 ROBOTS_TOKEN = "AdGenBot"
@@ -74,21 +75,20 @@ class _Fetcher:
         parts = urlsplit(url)
         origin = f"{parts.scheme}://{parts.netloc}"
         if origin not in self.robots:
-            rp = robotparser.RobotFileParser()
             try:
                 r = self._get(origin + "/robots.txt", MAX_PAGE, check_robots=False)
                 if r.status_code in (401, 403):
-                    rp.disallow_all = True
+                    rp = Robots(disallow_all=True)
                 elif r.status_code >= 500 or r.status_code == 429:
-                    rp.disallow_all = True          # server trouble / rate limited: be conservative
+                    rp = Robots(disallow_all=True)  # server trouble / rate limited: be conservative
                 elif r.status_code >= 400:
-                    rp.allow_all = True             # no robots.txt = everything allowed
+                    rp = Robots(allow_all=True)     # no robots.txt = everything allowed
                 else:
-                    rp.parse(r.text.splitlines())
+                    rp = Robots(r.text)             # most specific rule wins (RFC 9309)
             except BrandKitError:
                 raise
             except Exception:
-                rp.disallow_all = True              # unreachable robots.txt: don't guess
+                rp = Robots(disallow_all=True)      # unreachable robots.txt: don't guess
             self.robots[origin] = rp
         return self.robots[origin].can_fetch(ROBOTS_TOKEN, url)
 
@@ -270,16 +270,45 @@ def _meta(soup, *keys):
     return None
 
 
+def _group_indian(int_part):
+    """1234567 -> '12,34,567' (lakh/crore grouping, as Indian shops show prices)."""
+    s = str(int_part)
+    if len(s) <= 3:
+        return s
+    head, tail = s[:-3], s[-3:]
+    groups = []
+    while len(head) > 2:
+        groups.insert(0, head[-2:])
+        head = head[:-2]
+    return ",".join(([head] if head else []) + groups) + "," + tail
+
+
 def _fmt_price(price, currency):
+    """The amount in the shop's own currency, written the way that currency is usually written.
+    Never converted: only the formatting changes, the number stays exactly what the shop says."""
     if not price:
         return None
     try:
-        p = float(str(price).replace(",", "."))
-        txt = f"{p:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")   # German style 1.234,50
+        p = float(str(price).replace(",", ".")) if not isinstance(price, (int, float)) else float(price)
     except ValueError:
-        txt = str(price)
-    sym = {"EUR": "€", "USD": "$", "GBP": "£", "CHF": "CHF", "INR": "₹"}.get((currency or "").upper(), currency or "")
-    return f"{txt} {sym}".strip()
+        return str(price)
+    cur = (currency or "").upper()
+    whole, cents = f"{p:.2f}".split(".")
+    en = f"{int(whole):,}.{cents}"                                   # 1,234.50
+    de = en.replace(",", "X").replace(".", ",").replace("X", ".")    # 1.234,50
+    if cur == "EUR":
+        return f"{de} €"
+    if cur == "INR":
+        return f"₹{_group_indian(int(whole))}.{cents}"
+    if cur in ("USD", "AUD", "CAD", "NZD", "SGD"):
+        return ("$" if cur == "USD" else cur + " ") + en
+    if cur == "GBP":
+        return f"£{en}"
+    if cur == "CHF":
+        return f"CHF {en.replace(',', chr(8217))}"                   # CHF 1’234.50
+    if cur:
+        return f"{en} {cur}"
+    return de                                                        # currency unknown: just the number
 
 
 def _logo_candidates(soup, base, ld):
@@ -422,7 +451,7 @@ def _save(img, path_no_ext):
 # robots.txt and the SSRF checks apply to every request on every path.
 
 RENDERER_URL = os.environ.get("RENDERER_URL", "http://renderer:9000")
-MAX_PRODUCTS = 60                                 # products shown in the picker
+MAX_PRODUCTS = 1000                               # products in the picker (paged + search in the page)
 THUMB_SIDE = 400
 MAX_SITE_IMAGES = 4                               # hero / banner images from a homepage
 _IMG_EXT = re.compile(r"\.(jpe?g|png|webp|avif)(\?|$)", re.I)
@@ -496,10 +525,16 @@ def _is_shopify(text, headers):
             or "shopify" in (headers.get("powered-by", "") + headers.get("x-shopid", "")).lower())
 
 
-def _shopify_currency(text):
-    m = re.search(r'Shopify\.currency\s*=\s*\{\s*"active"\s*:\s*"([A-Z]{3})"', text) or \
-        re.search(r'"currencyCode"\s*:\s*"([A-Z]{3})"', text)
-    return m.group(1) if m else None
+def _shopify_currency(f, base, text):
+    """The shop's OWN currency (the one /products.json prices are in), never a currency the storefront converted
+    to for our location: /meta.json first, then the storefront's currency only if its exchange rate is 1."""
+    meta = _get_json(f, f"{_origin(base)}/meta.json")
+    if isinstance(meta, dict) and re.fullmatch(r"[A-Z]{3}", str(meta.get("currency") or "")):
+        return meta["currency"]
+    m = re.search(r'Shopify\.currency\s*=\s*\{\s*"active"\s*:\s*"([A-Z]{3})"\s*,\s*"rate"\s*:\s*"([\d.]+)"', text)
+    if m and float(m.group(2)) == 1.0:
+        return m.group(1)
+    return None
 
 
 def _shopify(f, url, currency):
@@ -511,9 +546,14 @@ def _shopify(f, url, currency):
         items, single = ([data["product"]] if isinstance(data, dict) and data.get("product") else []), True
     else:
         c = re.search(r"/collections/([^/?#]+)", path)
-        data = _get_json(f, f"{o}/collections/{c.group(1)}/products.json?limit=250" if c
-                         else f"{o}/products.json?limit=250")
-        items, single = (data.get("products") or [] if isinstance(data, dict) else []), False
+        list_url = f"{o}/collections/{c.group(1)}/products.json" if c else f"{o}/products.json"
+        items, single = [], False
+        for page in range(1, MAX_PRODUCTS // 250 + 1):            # 250 per page is Shopify's maximum
+            data = _get_json(f, f"{list_url}?limit=250&page={page}")
+            batch = data.get("products") or [] if isinstance(data, dict) else []
+            items += batch
+            if len(batch) < 250:
+                break
     out = []
     for p in items:
         if not isinstance(p, dict) or not p.get("title"):
@@ -535,12 +575,21 @@ def _is_woo(text):
 
 def _woo(f, url, slug=None):
     o = _origin(url)
+    data = None
     for path in ("/wp-json/wc/store/v1/products", "/wp-json/wc/store/products"):
-        data = _get_json(f, f"{o}{path}?" + (f"slug={slug}" if slug else "per_page=100"))
+        data = _get_json(f, f"{o}{path}?" + (f"slug={slug}" if slug else "per_page=100&page=1"))
         if isinstance(data, list):
             break
-    else:
+    if not isinstance(data, list):
         return []
+    if not slug and len(data) == 100:                        # more pages (100 is the Store API maximum)
+        for page in range(2, MAX_PRODUCTS // 100 + 1):
+            more = _get_json(f, f"{o}{path}?per_page=100&page={page}")
+            if not isinstance(more, list) or not more:
+                break
+            data += more
+            if len(more) < 100:
+                break
     out = []
     for p in data:
         if not isinstance(p, dict) or not p.get("name"):
@@ -756,7 +805,7 @@ def _json_products(bodies, base, currency):
     found = {}
 
     def walk(o, depth):
-        if depth > 6 or len(found) >= 400:
+        if depth > 6 or len(found) >= MAX_PRODUCTS:
             return
         if isinstance(o, list):
             dicts = [x for x in o[:500] if isinstance(x, dict)]
@@ -784,6 +833,16 @@ def _json_products(bodies, base, currency):
     return items
 
 
+def _currency_from_json(bodies):
+    """Most common currency code named in the data a page's JavaScript downloaded."""
+    codes = {}
+    for b in bodies:
+        for m in re.finditer(r'"(?:currency|currency_?code|currencyCode|priceCurrency|currency_iso)"\s*:\s*"([A-Z]{3})"',
+                             b, re.I):
+            codes[m.group(1).upper()] = codes.get(m.group(1).upper(), 0) + 1
+    return max(codes, key=codes.get) if codes else None
+
+
 def _currency_from_text(text):
     counts = [(text.count(sign), code) for sign, code in _CURRENCY_SIGNS]
     best = max(counts)
@@ -805,9 +864,10 @@ def _info_from_text(text):
     return slogan, offer
 
 
-def _render(url):
+def _render(url, allow_click=False):
     try:
-        r = httpx.post(f"{RENDERER_URL}/render", json={"url": url}, timeout=90, trust_env=False)
+        r = httpx.post(f"{RENDERER_URL}/render", json={"url": url, "allow_click": bool(allow_click)},
+                       timeout=90, trust_env=False)
         data = r.json()
     except Exception as e:
         print(f"[brandkit] renderer unavailable: {type(e).__name__}: {e}", flush=True)
@@ -818,13 +878,23 @@ def _render(url):
     return data
 
 
-def _enough_memory(mb=450):
-    try:
-        with open("/proc/meminfo") as fh:
-            info = dict(line.split(":", 1) for line in fh)
-        return int(info["MemAvailable"].split()[0]) // 1024 >= mb
-    except Exception:
-        return True
+def _enough_memory(mb=400, wait_s=30):
+    """The browser peaks at ~600 MB (its hard cap). Reads never overlap renders (one work queue), but right
+    after a render the memory takes a few seconds to come back, so wait for it a little before giving up."""
+    deadline = time.time() + wait_s
+    while True:
+        try:
+            with open("/proc/meminfo") as fh:
+                info = dict(line.split(":", 1) for line in fh)
+            free_mb = int(info["MemAvailable"].split()[0]) // 1024
+        except Exception:
+            return True
+        if free_mb >= mb:
+            return True
+        if time.time() >= deadline:
+            print(f"[brandkit] only {free_mb} MB free: not starting the browser", flush=True)
+            return False
+        time.sleep(2)
 
 
 # ------------------------------------------------------------------ downloads
@@ -861,7 +931,7 @@ def _save_images(f, cands, out_dir, prefix, limit):
 
 
 def _save_thumbs(f, products, out_dir):
-    """Small picture per product for the picker (4 at a time, each downscaled while decoding)."""
+    """Small picture per product for the picker (6 at a time, each downscaled while decoding)."""
     from concurrent.futures import ThreadPoolExecutor
 
     def one(i):
@@ -873,7 +943,7 @@ def _save_thumbs(f, products, out_dir):
             products[i]["thumb_file"] = os.path.basename(_save(img, os.path.join(out_dir, f"t_{i}")))
         except Exception as e:
             print(f"[brandkit] no thumb {u[:100]}: {e}", flush=True)
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=6) as pool:
         list(pool.map(one, range(len(products))))
 
 
@@ -920,9 +990,10 @@ def _fetch_page(f, url):
     return r
 
 
-def read_site(url, out_dir):
+def read_site(url, out_dir, allow_click=False):
     """Read a product page, shop homepage or company website. Saves images, thumbnails and logo into out_dir.
-    Returns the kit (see _kit_result). Raises BrandKitError with a message for the user."""
+    allow_click: the user confirmed it is their site or they have permission, so the headless browser may click
+    one "continue as guest" button on a login screen. Returns the kit. Raises BrandKitError for the user."""
     from bs4 import BeautifulSoup
     url = (url or "").strip()
     if not urlsplit(url).scheme:
@@ -942,7 +1013,7 @@ def read_site(url, out_dir):
 
         # (a) shop APIs
         if _is_shopify(text, r.headers):
-            currency = _shopify_currency(text) or _meta(soup, "og:price:currency", "product:price:currency")
+            currency = _shopify_currency(f, base, text)
             products, single = _shopify(f, base, currency)
             source = "shopify"
             notes.append(f"Shopify shop: {len(products)} product(s) from its public product list."
@@ -974,16 +1045,16 @@ def read_site(url, out_dir):
             if not _enough_memory():
                 notes.append("The server is busy, so the page was not rendered in a browser. Try again in a minute.")
             else:
-                rendered = _render(base)
+                rendered = _render(base, allow_click)
                 if rendered:
                     source = "browser"
                     rsoup = BeautifulSoup(rendered.get("html") or "", "lxml")
                     rld = _ld_objects(rsoup)
                     rtext = rendered.get("text") or ""
-                    currency = currency or _currency_from_text(rtext)
+                    bodies = [j["body"] for j in rendered.get("json") or []]
+                    currency = currency or _currency_from_json(bodies) or _currency_from_text(rtext)
                     html_product = _html_product(rsoup, base, rld)
-                    products = [html_product] if html_product else _json_products(
-                        [j["body"] for j in rendered.get("json") or []], base, currency)
+                    products = [html_product] if html_product else _json_products(bodies, base, currency)
                     single = bool(html_product)
                     if not products:
                         products = _product_links(rsoup, base, rld)
@@ -995,12 +1066,19 @@ def read_site(url, out_dir):
                     notes.append("Read with a browser (the site is a JavaScript app)"
                                  + (f", clicked '{rendered['clicked']}'" if rendered.get("clicked") else "")
                                  + f": {len(products)} product(s) found.")
+                    if rendered.get("guest_button") and not rendered.get("clicked"):
+                        notes.append(f"This site opens on a login screen. To read its products, tick “This is my "
+                                     f"own website / I have permission” and load again: the reader will then click "
+                                     f"“{rendered['guest_button']}” once, like a visitor (it never signs in).")
                 else:
                     notes.append("The page could not be rendered in a browser.")
 
         logo_url, logo_file, colors = _logo_and_colors(f, soup, base, ld, out_dir)
         site_imgs = _save_images(f, site["site_images"], out_dir, "site", MAX_SITE_IMAGES)
-        products = products[:MAX_PRODUCTS]
+        if len(products) >= MAX_PRODUCTS:
+            notes.append(f"This shop has {MAX_PRODUCTS} or more products: the first {MAX_PRODUCTS} are listed. "
+                         "Use the search, or paste the link of the product page itself.")
+            products = products[:MAX_PRODUCTS]
         kit = {"url": base, "source": source, "notes": notes, "company": site["company"],
                "slogan": site["slogan"], "offer": site["offer"], "site_description": site["description"],
                "currency": currency, "logo_url": logo_url, "logo_file": logo_file, "colors": colors,

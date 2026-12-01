@@ -81,6 +81,13 @@ CREATE TABLE IF NOT EXISTS usage (           -- counted actions for daily limits
     kind TEXT NOT NULL,                      -- storyboard | rethink
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+CREATE TABLE IF NOT EXISTS site_permissions (   -- "my own site / I have permission" ticks (allows the guest click)
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    client_id TEXT NOT NULL DEFAULT 'admin',
+    url TEXT NOT NULL,
+    ip TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 CREATE TABLE IF NOT EXISTS llm_usage (       -- tokens per LLM/image call (cost on the admin page later)
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     client_id TEXT NOT NULL DEFAULT 'admin',

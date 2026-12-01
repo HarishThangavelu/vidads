@@ -12,7 +12,8 @@ Safety
   with the same user agent token as the app.
 - Images, media and fonts are not downloaded (saves memory; the app fetches the images it needs itself).
 
-- Single-page apps that open on a login screen: if no shop data arrived, it clicks ONE visible button like
+- Single-page apps that open on a login screen: ONLY if the user confirmed it is their own site or they have
+  permission ("allow_click": true), and if no shop data arrived, it clicks ONE visible button like
   "Continue as guest" / "Als Gast fortfahren" / "Skip" (never sign in, register, pay or anything with a form),
   like a normal visitor would. Flutter apps draw on a canvas, so their accessibility layer is switched on first
   to read the text and find the buttons.
@@ -29,8 +30,9 @@ import threading
 import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib import robotparser
 from urllib.parse import urlsplit
+
+from robots import Robots as RobotRules   # app/robots.py, copied in at build time
 
 USER_AGENT = "AdGenBot/0.1 (+https://ads.nexorg.in)"
 ROBOTS_TOKEN = "AdGenBot"
@@ -136,7 +138,6 @@ class Robots:
         p = urlsplit(url)
         origin = f"{p.scheme}://{p.netloc}"
         if origin not in self.cache:
-            rp = robotparser.RobotFileParser()
             try:
                 if public_ip(p.hostname, p.port or 443) is None:
                     raise ValueError("not public")
@@ -144,21 +145,21 @@ class Robots:
                 opener = urllib.request.build_opener(urllib.request.ProxyHandler(
                     {"http": f"http://127.0.0.1:{PROXY_PORT}", "https": f"http://127.0.0.1:{PROXY_PORT}"}))
                 with opener.open(req, timeout=10) as r:
-                    rp.parse(r.read(512 * 1024).decode("utf-8", "replace").splitlines())
+                    rp = RobotRules(r.read(512 * 1024).decode("utf-8", "replace"))
             except urllib.error.HTTPError as e:
                 if e.code in (401, 403) or e.code >= 500 or e.code == 429:
-                    rp.disallow_all = True
+                    rp = RobotRules(disallow_all=True)
                 else:
-                    rp.allow_all = True              # no robots.txt = allowed
+                    rp = RobotRules(allow_all=True)  # no robots.txt = allowed
             except Exception:
-                rp.disallow_all = True               # unreachable: don't guess
+                rp = RobotRules(disallow_all=True)   # unreachable: don't guess
             self.cache[origin] = rp
         return self.cache[origin].can_fetch(ROBOTS_TOKEN, url)
 
 
 # ------------------------------------------------------------------ rendering
 
-def render(url):
+def render(url, allow_click=False):
     from playwright.sync_api import sync_playwright
     robots = Robots()
     if not robots.allowed(url):
@@ -217,9 +218,10 @@ def render(url):
             settle(page)
             accessibility_on(page)
             text = visible_text(page)          # before any click: hero, offer, slogan live here
-            clicked = None
+            clicked = guest = None
             if not any(_looks_like_shop_data(c["body"]) for c in captured):
-                clicked = click_guest(page)
+                guest = find_guest(page)
+                clicked = click_guest(page, guest) if guest and allow_click else None
                 if clicked:
                     settle(page)
                     n = len(captured)
@@ -233,7 +235,8 @@ def render(url):
                         text = (text + "\n" + after)[:MAX_TEXT]
             html = page.content()
             return {"final_url": page.url, "title": page.title(), "html": html[:MAX_HTML], "text": text,
-                    "json": captured, "clicked": clicked, "blocked": blocked[0], "requests": log}
+                    "json": captured, "clicked": clicked, "guest_button": guest[1] if guest else None,
+                    "blocked": blocked[0], "requests": log}
         finally:
             browser.close()
 
@@ -263,16 +266,25 @@ def accessibility_on(page):
         pass
 
 
-def click_guest(page):
-    """Click ONE 'continue as guest'-type button, if there is one. Returns its label or None."""
+def find_guest(page):
+    """(button, label) of ONE visible 'continue as guest'-type button, or None."""
     try:
         buttons = page.get_by_role("button")
         for i in range(min(buttons.count(), 60)):
             b = buttons.nth(i)
             label = " ".join(((b.inner_text(timeout=500) or "") + " " + (b.get_attribute("aria-label") or "")).split())
             if label and len(label) <= 40 and GUEST.search(label) and not NEVER.search(label) and b.is_visible():
-                b.click(timeout=3000)
-                return label
+                return b, label
+    except Exception as e:
+        print(f"[renderer] looking for a guest button failed: {e}", flush=True)
+    return None
+
+
+def click_guest(page, guest):
+    """Click it (only called when the user gave permission). Returns its label or None."""
+    try:
+        guest[0].click(timeout=3000)
+        return guest[1]
     except Exception as e:
         print(f"[renderer] guest click failed: {e}", flush=True)
     return None
@@ -289,12 +301,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(404, {"error": "not found"})
         try:
             n = int(self.headers.get("Content-Length") or 0)
-            url = json.loads(self.rfile.read(min(n, 10_000)))["url"]
+            body = json.loads(self.rfile.read(min(n, 10_000)))
+            url, allow_click = body["url"], body.get("allow_click") is True
             p = urlsplit(url)
             if p.scheme not in ("http", "https") or not p.hostname or public_ip(p.hostname, p.port or 443) is None:
                 return self._send(400, {"error": "not a public website"})
             t = time.time()
-            out = render(url)
+            out = render(url, allow_click)
             out["seconds"] = round(time.time() - t, 1)
             self._send(200, out)
         except Exception as e:

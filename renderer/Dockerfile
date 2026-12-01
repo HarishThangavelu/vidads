@@ -6,6 +6,6 @@ RUN useradd -m render && cp -r /root/.cache/ms-playwright /home/render/.cache-pw
 ENV PLAYWRIGHT_BROWSERS_PATH=/home/render/.cache-pw
 USER render
 WORKDIR /home/render
-COPY server.py .
+COPY renderer/server.py app/robots.py ./
 EXPOSE 9000
 CMD ["python", "-u", "server.py"]

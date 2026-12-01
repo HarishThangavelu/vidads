@@ -5,14 +5,14 @@ import threading
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
 
 import shutil
 
 from . import brandkit, db, details, gemini, pipeline, stories, workqueue
-from .auth import auth
+from .auth import auth, current_client
 
 NUM_VARIANTS = int(os.environ.get("NUM_VARIANTS", "3"))
 MAX_JOBS_PER_DAY = int(os.environ.get("MAX_JOBS_PER_DAY", "20"))   # cost guard
@@ -29,14 +29,19 @@ JOB_QUEUE = workqueue.JOB_QUEUE                                  # ONE worker: m
 def _job_worker():
     while True:
         item = JOB_QUEUE.get()
+        kind = item[0] if isinstance(item, tuple) else "job"
+        workqueue.CURRENT.update(kind=kind, since=__import__("time").time())
         try:
-            if isinstance(item, tuple) and item[0] == "story":
+            if kind == "story":
                 stories.render_storyboard(item[1])
+            elif kind == "task":                  # website read: never at the same time as a render
+                workqueue.run_task(item[1])
             else:
                 run_job(item)
         except Exception:
             traceback.print_exc()
         finally:
+            workqueue.CURRENT.update(kind=None, since=None)
             JOB_QUEUE.task_done()
 
 
@@ -357,6 +362,7 @@ def get_job(job_id: int, user=Depends(auth)):
 class BrandKitRequest(BaseModel):
     url: str
     brand: str | None = None
+    permission: bool = False                  # "my own site / I have permission": allows the guest click
 
 
 def _kit_response(kit_id, kit):
@@ -387,48 +393,72 @@ def _save_kit(d, kit):
     os.replace(tmp, os.path.join(d, "kit.json"))
 
 
-@app.post("/api/brandkit")
-def post_brandkit(body: BrandKitRequest, user=Depends(auth)):
+def _client_ip(request):
+    fwd = request.headers.get("x-forwarded-for", "")
+    return (fwd.split(",")[0].strip() or (request.client.host if request.client else ""))[:64]
+
+
+@app.post("/api/brandkit", status_code=202)
+def post_brandkit(body: BrandKitRequest, request: Request, client=Depends(current_client)):
     """Read a website: products (or the one product of a product page), company name, slogan, offer, images,
-    logo, colours. Saves colours + logo to the brand if one is given."""
-    kit_id, d = brandkit.new_kit_dir(db.DATA_DIR)
-    try:
-        kit = brandkit.read_site(body.url[:2000], d)
-    except brandkit.BrandKitError as e:
-        shutil.rmtree(d, ignore_errors=True)
-        raise HTTPException(422, str(e))
-    except Exception as e:
-        traceback.print_exc()
-        shutil.rmtree(d, ignore_errors=True)
-        raise HTTPException(502, f"Could not read that page ({type(e).__name__}). Please upload photos instead.")
-    _save_kit(d, kit)
+    logo, colours. Runs in the work queue (never during a render); poll GET /api/brandkit/task/{task_id}."""
+    url = body.url.strip()[:2000]
+    if not url:
+        raise HTTPException(400, "Please paste a link.")
+    if body.permission:                       # who confirmed what, when, from where
+        db.run("INSERT INTO site_permissions(client_id, url, ip) VALUES(?,?,?)", (client, url, _client_ip(request)))
     brand = (body.brand or "").strip().lower()[:60]
-    if brand and (kit["colors"] or kit["logo_file"]):
-        logo_path = None
-        if kit["logo_file"]:
-            logo_path = os.path.join(_brand_dir(brand), "logo.png")
-            shutil.copyfile(os.path.join(d, kit["logo_file"]), logo_path)
-        db.set_brand_kit(brand, kit["colors"], logo_path)
-    return _kit_response(kit_id, kit)
+
+    def read():
+        kit_id, d = brandkit.new_kit_dir(db.DATA_DIR)
+        try:
+            kit = brandkit.read_site(url, d, allow_click=body.permission)
+        except brandkit.BrandKitError as e:
+            shutil.rmtree(d, ignore_errors=True)
+            raise workqueue.TaskError(str(e))
+        except Exception:
+            shutil.rmtree(d, ignore_errors=True)
+            raise
+        _save_kit(d, kit)
+        if brand and (kit["colors"] or kit["logo_file"]):
+            logo_path = None
+            if kit["logo_file"]:
+                logo_path = os.path.join(_brand_dir(brand), "logo.png")
+                shutil.copyfile(os.path.join(d, kit["logo_file"]), logo_path)
+            db.set_brand_kit(brand, kit["colors"], logo_path)
+        return _kit_response(kit_id, kit)
+    return {"task_id": workqueue.submit(read, f"read {url[:80]}")}
+
+
+@app.get("/api/brandkit/task/{task_id}")
+def brandkit_task(task_id: str, user=Depends(auth)):
+    st = workqueue.status(task_id)
+    if st is None:
+        raise HTTPException(404, "This website read is no longer known (server restarted?). Please load it again.")
+    return st
 
 
 class PickRequest(BaseModel):
     index: int
 
 
-@app.post("/api/brandkit/{kit_id}/pick")
+@app.post("/api/brandkit/{kit_id}/pick", status_code=202)
 def pick_product(kit_id: str, body: PickRequest, user=Depends(auth)):
-    """The user picked one product from a homepage's product list: load its images (and page)."""
-    kit = _kit_info(kit_id)
-    if not kit:
+    """The user picked one product from a homepage's product list: load its images (and page). Queued like a
+    website read; poll GET /api/brandkit/task/{task_id}."""
+    if not _kit_info(kit_id):
         raise HTTPException(404, "That website is no longer loaded. Please load it again.")
     d = os.path.join(db.DATA_DIR, "brandkit", kit_id)
-    try:
-        kit = brandkit.select_product(kit, body.index, d)
-    except brandkit.BrandKitError as e:
-        raise HTTPException(422, str(e))
-    _save_kit(d, kit)
-    return _kit_response(kit_id, kit)
+
+    def pick():
+        kit = _kit_info(kit_id)
+        try:
+            kit = brandkit.select_product(kit, body.index, d)
+        except brandkit.BrandKitError as e:
+            raise workqueue.TaskError(str(e))
+        _save_kit(d, kit)
+        return _kit_response(kit_id, kit)
+    return {"task_id": workqueue.submit(pick, f"pick {kit_id}/{body.index}")}
 
 
 def _kit_info(kit_id):
