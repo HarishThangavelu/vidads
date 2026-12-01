@@ -1,7 +1,7 @@
-"""Product page link -> product name, price, description, product images, logo and brand colours.
+"""Website link -> products (name, price, sale price, images), company name, slogan, current offer, logo, colours.
 
 Polite by design: honest User-Agent, robots.txt is checked and respected for every URL we fetch, and we only
-fetch the page the client gave us plus its images and logo. No bypassing of bot protection: if the shop
+fetch the page the client gave us, the shop's public product list, images and logo. No bypassing of bot protection: if the shop
 blocks us, we say so and the user uploads photos instead.
 """
 import html
@@ -411,143 +411,661 @@ def _save(img, path_no_ext):
     return path
 
 
-def from_product_url(url, out_dir):
-    """Read a product page. Saves images + logo into out_dir. Raises BrandKitError with a user message."""
+# ================================================================== reading a site
+#
+# Order (cheapest and most exact first):
+#   (a) shop APIs: Shopify /products.json (or /collections/<x>/products.json, /products/<handle>.json),
+#       WooCommerce Store API /wp-json/wc/store/v1/products
+#   (b) the page HTML: product page (JSON-LD, gallery) or, for a homepage, site info + links to product pages
+#   (c) only if (a) and (b) found nothing: the page rendered by a headless browser (separate container,
+#       hard memory cap), reading its text and the shop data its JavaScript downloads
+# robots.txt and the SSRF checks apply to every request on every path.
+
+RENDERER_URL = os.environ.get("RENDERER_URL", "http://renderer:9000")
+MAX_PRODUCTS = 60                                 # products shown in the picker
+THUMB_SIDE = 400
+MAX_SITE_IMAGES = 4                               # hero / banner images from a homepage
+_IMG_EXT = re.compile(r"\.(jpe?g|png|webp|avif)(\?|$)", re.I)
+_CURRENCY_SIGNS = (("€", "EUR"), ("₹", "INR"), ("£", "GBP"), ("CHF", "CHF"), ("$", "USD"))
+
+
+def _num(v):
+    """'3.99', '1.234,50', '₹ 250', 2500 -> float, or None (0 counts as no price)."""
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return float(v) if v > 0 else None
+    s = re.sub(r"[^\d.,]", "", str(v))
+    if not s:
+        return None
+    if "," in s and "." in s:
+        s = s.replace(".", "").replace(",", ".") if s.rfind(",") > s.rfind(".") else s.replace(",", "")
+    elif "," in s:
+        s = s.replace(",", ".") if len(s.rsplit(",", 1)[1]) in (1, 2) else s.replace(",", "")
+    try:
+        n = float(s)
+    except ValueError:
+        return None
+    return n if n > 0 else None
+
+
+def _product(name, price=None, regular=None, currency=None, images=(), url=None, description=None,
+             brand=None, category=None, thumb=None):
+    """One product record. images: [(url, alt)]. price = what you pay now, regular = before a discount."""
+    price, regular = _num(price), _num(regular)
+    if price is None and regular is not None:
+        price, regular = regular, None
+    if regular is not None and price is not None and regular <= price:
+        regular = None
+    discount = round((1 - price / regular) * 100) if price and regular else None
+    desc = re.sub(r"<[^>]+>", " ", html.unescape(description or ""))
+    return {"name": " ".join(html.unescape(str(name)).split())[:200],
+            "price": price, "regular_price": regular, "currency": currency,
+            "price_text": _fmt_price(price, currency) if price else None,
+            "regular_price_text": _fmt_price(regular, currency) if regular else None,
+            "discount": discount if discount and 0 < discount < 95 else None,
+            "images": [(u, (a or "")[:200]) for u, a in images if u][:MAX_IMAGES],
+            "thumb": thumb or (images[0][0] if images else None),
+            "url": url, "description": " ".join(desc.split())[:1000] or None,
+            "brand": brand, "category": category}
+
+
+def _get_json(f, url):
+    try:
+        r = f.get(url, MAX_PAGE * 2)
+    except (BrandKitError, httpx.HTTPError) as e:       # robots-disallowed or unreachable: just skip
+        print(f"[brandkit] skip {url[:120]}: {e}", flush=True)
+        return None
+    if r.status_code != 200:
+        return None
+    try:
+        return json.loads(r.text)
+    except ValueError:
+        return None
+
+
+# ------------------------------------------------------------------ (a) shop APIs
+
+def _origin(url):
+    p = urlsplit(url)
+    return f"{p.scheme}://{p.netloc}"
+
+
+def _is_shopify(text, headers):
+    return ("cdn.shopify.com" in text or "Shopify.shop" in text
+            or "shopify" in (headers.get("powered-by", "") + headers.get("x-shopid", "")).lower())
+
+
+def _shopify_currency(text):
+    m = re.search(r'Shopify\.currency\s*=\s*\{\s*"active"\s*:\s*"([A-Z]{3})"', text) or \
+        re.search(r'"currencyCode"\s*:\s*"([A-Z]{3})"', text)
+    return m.group(1) if m else None
+
+
+def _shopify(f, url, currency):
+    """Products from Shopify's public JSON. Returns (products, single) where single=True for a product link."""
+    o, path = _origin(url), urlsplit(url).path
+    m = re.search(r"/products/([^/?#]+)", path)
+    if m:
+        data = _get_json(f, f"{o}/products/{m.group(1)}.json")
+        items, single = ([data["product"]] if isinstance(data, dict) and data.get("product") else []), True
+    else:
+        c = re.search(r"/collections/([^/?#]+)", path)
+        data = _get_json(f, f"{o}/collections/{c.group(1)}/products.json?limit=250" if c
+                         else f"{o}/products.json?limit=250")
+        items, single = (data.get("products") or [] if isinstance(data, dict) else []), False
+    out = []
+    for p in items:
+        if not isinstance(p, dict) or not p.get("title"):
+            continue
+        variants = [v for v in p.get("variants") or [] if isinstance(v, dict)]
+        v = next((x for x in variants if x.get("available")), variants[0] if variants else {})
+        imgs = [(im.get("src"), im.get("alt") or "") for im in p.get("images") or [] if isinstance(im, dict)]
+        thumb = imgs[0][0] + ("&" if "?" in imgs[0][0] else "?") + f"width={THUMB_SIDE}" if imgs else None
+        out.append(_product(p["title"], v.get("price"), v.get("compare_at_price"), currency, imgs,
+                            f"{o}/products/{p.get('handle')}", p.get("body_html"),
+                            p.get("vendor"), p.get("product_type") or None, thumb))
+    return out, single
+
+
+def _is_woo(text):
+    t = text.lower()
+    return "woocommerce" in t or "wc-block" in t or "/wp-content/plugins/woocommerce" in t
+
+
+def _woo(f, url, slug=None):
+    o = _origin(url)
+    for path in ("/wp-json/wc/store/v1/products", "/wp-json/wc/store/products"):
+        data = _get_json(f, f"{o}{path}?" + (f"slug={slug}" if slug else "per_page=100"))
+        if isinstance(data, list):
+            break
+    else:
+        return []
+    out = []
+    for p in data:
+        if not isinstance(p, dict) or not p.get("name"):
+            continue
+        pr = p.get("prices") or {}
+        div = 10 ** int(pr.get("currency_minor_unit") or 0)
+        val = lambda k: (int(pr[k]) / div) if str(pr.get(k) or "").isdigit() else None
+        imgs = [(im.get("src"), im.get("alt") or "") for im in p.get("images") or [] if isinstance(im, dict)]
+        thumb = next((im.get("thumbnail") for im in p.get("images") or [] if isinstance(im, dict)), None)
+        price, regular = val("price"), val("regular_price")
+        out.append(_product(p["name"], price, regular if regular and price and regular > price else None,
+                            pr.get("currency_code"), imgs, p.get("permalink"),
+                            p.get("short_description") or p.get("description"), None,
+                            ", ".join(c.get("name", "") for c in p.get("categories") or [] if isinstance(c, dict))
+                            or None, thumb))
+    return out
+
+
+# ------------------------------------------------------------------ (b) HTML
+
+def _html_product(soup, base, ld):
+    """The product of a product page (JSON-LD / og / gallery), or None if this is not a product page."""
+    product = next((o for o in ld if _types(o) & {"product", "productgroup"} and o.get("name")), {})
+    is_product = bool(product) or (_meta(soup, "og:type") or "").lower().startswith("product") \
+        or bool(_meta(soup, "product:price:amount"))
+    if not is_product:
+        return None
+    name = _s(product.get("name")) or _meta(soup, "og:title", "twitter:title") or \
+        (soup.title.string.strip() if soup.title and soup.title.string else "")
+    desc = _s(product.get("description")) or _meta(soup, "og:description", "description", "twitter:description")
+    price, currency = _offer(product)
+    if not price:
+        price = _meta(soup, "product:price:amount", "og:price:amount")
+        currency = _meta(soup, "product:price:currency", "og:price:currency")
+    regular = _meta(soup, "product:original_price:amount")
+    crumbs = []                                   # breadcrumbs help the planner pick the category
+    for o in ld:
+        if "breadcrumblist" in _types(o) and isinstance(o.get("itemListElement"), list):
+            for it in o["itemListElement"]:
+                if isinstance(it, dict):
+                    nm = _s(it.get("name")) or (_s(it["item"].get("name")) if isinstance(it.get("item"), dict) else None)
+                    if nm:
+                        crumbs.append(nm)
+            break
+    category = " > ".join(x for x in [_s(product.get("category"))] + crumbs[:-1] if x)[:200] or None
+
+    # images: JSON-LD + the product gallery markup, then og:image / twitter:image / image_src
+    alts = _ld_image_alts(product.get("image"))
+    cands = [(u, alts.get(u, "")) for u in _images_of(product.get("image"))]
+    cands += _gallery_images(soup)
+    cands += [(x, "") for x in (_meta(soup, "og:image", "og:image:secure_url"), _meta(soup, "twitter:image")) if x]
+    link = soup.find("link", rel=lambda r_: r_ and "image_src" in r_)
+    if link and link.get("href"):
+        cands.append((link["href"], ""))
+    return _product(name or "", price, regular, currency, _dedupe_images(cands, base), base, desc,
+                    _s(product.get("brand")), category)
+
+
+def _dedupe_images(cands, base):
+    by_key, order = {}, []                    # one entry per image; the unsized (biggest) URL wins
+    for c, alt in cands:
+        u = urljoin(base, (c or "").strip())
+        if not u.startswith("http"):
+            continue
+        k = _image_key(u)
+        if k not in by_key:
+            by_key[k] = [u, alt]
+            order.append(k)
+        else:
+            if _sized(by_key[k][0]) and not _sized(u):
+                by_key[k][0] = u
+            by_key[k][1] = by_key[k][1] or alt
+    return [tuple(by_key[k]) for k in order]
+
+
+_PRODUCT_LINK = re.compile(r"/(products?|produkte?|artikel|item|shop|p|dp|services?|leistungen|angebote?)/[^/?#]+",
+                           re.I)
+
+
+def _product_links(soup, base, ld):
+    """Homepage mode: products/services linked from the page (JSON-LD ItemList first, then links)."""
+    host = urlsplit(base).netloc.lower()
+    out, seen = [], set()
+
+    def add(u, name, img):
+        u = urljoin(base, u).split("#")[0]
+        if u in seen or urlsplit(u).netloc.lower() != host or not name:
+            return
+        seen.add(u)
+        out.append(_product(name, images=[(urljoin(base, img), "")] if img else (), url=u))
+    for o in ld:
+        if "itemlist" in _types(o):
+            for it in o.get("itemListElement") or []:
+                it = it.get("item", it) if isinstance(it, dict) else None
+                if isinstance(it, dict) and isinstance(it.get("url"), str):
+                    imgs = _images_of(it.get("image"))
+                    add(it["url"], _s(it.get("name")), imgs[0] if imgs else None)
+    for a in soup.find_all("a", href=True):
+        if len(out) >= MAX_PRODUCTS:
+            break
+        href = a["href"]
+        if not _PRODUCT_LINK.search(urlsplit(urljoin(base, href)).path):
+            continue
+        img = a.find("img")
+        name = " ".join(a.get_text(" ").split()) or (img.get("alt") if img else "") or a.get("title") or ""
+        if 2 <= len(name) <= 120:
+            add(href, name, _largest_src(img) if img else None)
+    return out
+
+
+_ANNOUNCE = (".announcement-bar", "[class*=announcement]", "[id*=announcement]", "[class*=promo-bar]",
+             "[class*=promobar]", "[class*=top-bar]", "[class*=topbar]", "[class*=notice-bar]", "[class*=marquee]")
+_HERO = ("[class*=hero]", "[class*=banner]", "[class*=slideshow]", "[class*=slider]", "[class*=carousel]")
+_OFFER_WORDS = re.compile(r"\d+\s?%|\bfree\b|gratis|kostenlos|\boff\b|rabatt|\bsale\b|\bdeal|\bsave\b|spare|"
+                          r"versandkostenfrei|free (delivery|shipping)|angebot|aktion|black friday|code", re.I)
+
+
+def _company_from_title(title, host):
+    parts = [p.strip() for p in re.split(r"\s[|–—·:-]\s", title or "") if p.strip()]
+    hostkey = re.sub(r"[^a-z0-9]", "", host.lower().removeprefix("www.").split(".")[0])
+    for p in parts:
+        if hostkey and re.sub(r"[^a-z0-9]", "", p.lower()) in (hostkey, hostkey.replace("the", "")):
+            return p
+    return parts[-1] if len(parts) > 1 else None
+
+
+def _site_info(soup, base, ld, product_page):
+    org = next((o for o in ld if _types(o) & {"organization", "onlinestore", "store", "localbusiness"}), {})
+    site = next((o for o in ld if "website" in _types(o)), {})
+    title = soup.title.string.strip() if soup.title and soup.title.string else ""
+    company = _meta(soup, "og:site_name", "application-name") or _s(org.get("name")) or _s(site.get("name")) \
+        or _company_from_title(title, urlsplit(base).netloc)
+    slogan = _s(org.get("slogan"))
+    if not slogan and not product_page:           # on a product page the h1 is the product name
+        for sel in _HERO + ("main", "body"):
+            box = soup.select_one(sel)
+            h = box.find(["h1", "h2"]) if box else None
+            txt = " ".join(h.get_text(" ").split()) if h else ""
+            if 8 <= len(txt) <= 90 and (not company or txt.lower() != company.lower()):
+                slogan = txt
+                break
+    offer = None
+    for sel in _ANNOUNCE:
+        for el in soup.select(sel)[:3]:
+            txt = " ".join(el.get_text(" ").split())
+            if 6 <= len(txt) <= 200:
+                offer = txt
+                break
+        if offer:
+            break
+    hero = []
+    if not product_page:
+        for sel in _HERO:
+            for img in soup.select(f"{sel} img")[:6]:
+                src = _largest_src(img)
+                if src:
+                    hero.append((src, img.get("alt") or ""))
+        og = _meta(soup, "og:image", "og:image:secure_url")
+        if og:
+            hero.append((og, ""))
+    return {"company": company, "slogan": slogan, "offer": offer,
+            "description": _meta(soup, "og:description", "description"),
+            "site_images": _dedupe_images(hero, base)[:MAX_SITE_IMAGES]}
+
+
+# ------------------------------------------------------------------ (c) headless browser
+
+_NAME_KEYS = ("product_name", "productname", "name", "title", "product_title", "producttitle", "item_name")
+_SALE_KEYS = ("selling_price", "sellingprice", "sale_price", "saleprice", "special_price", "final_price",
+              "offer_price", "current_price", "selectedvarsellprice", "price", "amount")
+_REG_KEYS = ("mrp", "regular_price", "regularprice", "compare_at_price", "original_price", "list_price",
+             "old_price", "was_price", "selectedvarmrp")
+
+
+def _jget(d, keys):
+    low = {k.lower(): v for k, v in d.items() if isinstance(k, str)}
+    for k in keys:
+        v = low.get(k)
+        if v not in (None, "", [], {}):
+            return v
+    return None
+
+
+def _jimages(d, base):
+    out = []
+    for k, v in d.items():
+        if not isinstance(k, str) or not re.search(r"image|img|photo|thumb|picture|media", k, re.I):
+            continue
+        for x in (v if isinstance(v, list) else [v]):
+            if isinstance(x, dict):
+                x = x.get("src") or x.get("url") or x.get("image")
+            if isinstance(x, str) and (_IMG_EXT.search(x) or "image" in x.lower()) and \
+                    x.startswith(("http", "/")):
+                out.append((urljoin(base, x), ""))
+    return out
+
+
+def _jproduct(d, base, currency):
+    name = _jget(d, _NAME_KEYS)
+    if not isinstance(name, str) or not 2 <= len(name.strip()) <= 150:
+        return None
+    src = [d] + [x for k in ("variants", "prices", "offers", "price") for x in
+                 ((d.get(k) if isinstance(d.get(k), list) else [d.get(k)]) if k in d else []) if isinstance(x, dict)]
+    price = next((p for s in src for p in [_num(_jget(s, _SALE_KEYS))] if p), None)
+    regular = next((p for s in src for p in [_num(_jget(s, _REG_KEYS))] if p), None)
+    desc = _jget(d, ("description", "short_description", "shortdescription"))
+    return _product(name, price, regular, currency, _jimages(d, base),
+                    description=desc if isinstance(desc, str) else None)
+
+
+def _json_products(bodies, base, currency):
+    """Lists of product-like objects in the JSON a page's JavaScript downloaded."""
+    found = {}
+
+    def walk(o, depth):
+        if depth > 6 or len(found) >= 400:
+            return
+        if isinstance(o, list):
+            dicts = [x for x in o[:500] if isinstance(x, dict)]
+            if len(dicts) >= 2:
+                named = [x for x in dicts if isinstance(_jget(x, _NAME_KEYS), str)]
+                with_img = [x for x in named if _jimages(x, base)]
+                if len(named) >= 0.6 * len(dicts) and len(with_img) >= 0.3 * len(dicts):
+                    for x in dicts:
+                        p = _jproduct(x, base, currency)
+                        if p and p["name"].lower() not in found:
+                            found[p["name"].lower()] = p
+                    return
+            for x in o[:500]:
+                walk(x, depth + 1)
+        elif isinstance(o, dict):
+            for v in o.values():
+                walk(v, depth + 1)
+    for b in bodies:
+        try:
+            walk(json.loads(b), 0)
+        except ValueError:
+            continue
+    items = list(found.values())
+    items.sort(key=lambda p: (p["discount"] is None, not p["images"]))    # offers first, then with images
+    return items
+
+
+def _currency_from_text(text):
+    counts = [(text.count(sign), code) for sign, code in _CURRENCY_SIGNS]
+    best = max(counts)
+    return best[1] if best[0] else None
+
+
+def _info_from_text(text):
+    """Slogan and offer from a rendered page's visible text (apps that draw everything themselves)."""
+    lines = [" ".join(x.split()) for x in (text or "").splitlines()]
+    lines = [x for x in lines if x]
+    slogan = next((x for x in lines if 15 <= len(x) <= 80 and len(x.split()) >= 3 and not x.isupper()
+                   and not _OFFER_WORDS.search(x) and not re.search(r"sign|log ?in|password|cookie", x, re.I)), None)
+    offer = None
+    for i, x in enumerate(lines):
+        if _OFFER_WORDS.search(x) and len(x) <= 120:
+            nxt = lines[i + 1] if i + 1 < len(lines) else ""
+            offer = f"{x} {nxt}" if nxt and nxt[:1].islower() and len(nxt) <= 80 else x
+            break
+    return slogan, offer
+
+
+def _render(url):
+    try:
+        r = httpx.post(f"{RENDERER_URL}/render", json={"url": url}, timeout=90, trust_env=False)
+        data = r.json()
+    except Exception as e:
+        print(f"[brandkit] renderer unavailable: {type(e).__name__}: {e}", flush=True)
+        return None
+    if r.status_code != 200 or data.get("error"):
+        print(f"[brandkit] renderer: {data.get('error')}", flush=True)
+        return None
+    return data
+
+
+def _enough_memory(mb=450):
+    try:
+        with open("/proc/meminfo") as fh:
+            info = dict(line.split(":", 1) for line in fh)
+        return int(info["MemAvailable"].split()[0]) // 1024 >= mb
+    except Exception:
+        return True
+
+
+# ------------------------------------------------------------------ downloads
+
+def _download(f, url, max_side=2000):
+    r = f.get(url, MAX_IMAGE)
+    if r.status_code != 200:
+        raise ValueError(f"HTTP {r.status_code}")
+    return _open_image(r.content, max_side=max_side)
+
+
+def _save_images(f, cands, out_dir, prefix, limit):
+    """Download images one by one (never more than one decoded bitmap in RAM). Returns image entries."""
+    out = []
+    for u, alt in cands[:MAX_CANDIDATES]:
+        if len(out) >= limit:
+            break
+        try:
+            img = _download(f, u)
+        except Exception as e:                 # robots-disallowed, not an image, too big, ...
+            print(f"[brandkit] skip image {u[:120]}: {e}", flush=True)
+            continue
+        if min(img.size) < MIN_SIDE:
+            continue
+        try:
+            path = _save(img, os.path.join(out_dir, f"{prefix}_{len(out)}"))
+        except Exception as e:
+            print(f"[brandkit] could not save image {u[:120]}: {e}", flush=True)
+            continue
+        out.append({"source_url": u, "file": os.path.basename(path), "width": img.width, "height": img.height,
+                    "alt": (alt or "")[:200]})
+        del img
+    return out
+
+
+def _save_thumbs(f, products, out_dir):
+    """Small picture per product for the picker (4 at a time, each downscaled while decoding)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(i):
+        u = products[i].get("thumb")
+        if not u:
+            return
+        try:
+            img = _download(f, u, max_side=THUMB_SIDE)
+            products[i]["thumb_file"] = os.path.basename(_save(img, os.path.join(out_dir, f"t_{i}")))
+        except Exception as e:
+            print(f"[brandkit] no thumb {u[:100]}: {e}", flush=True)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(one, range(len(products))))
+
+
+def _logo_and_colors(f, soup, base, ld, out_dir):
+    logo_img, logo_url, logo_file = None, None, None
+    for u in _logo_candidates(soup, base, ld)[:6]:
+        try:
+            cand = _download(f, u, max_side=800)
+        except Exception:
+            continue
+        if max(cand.size) < 48:               # tiny favicon: useless for colours and as a logo
+            continue
+        logo_img, logo_url = cand, u
+        break
+    if logo_img is not None:
+        try:
+            logo_img = logo_img.convert("RGBA")
+            logo_img.save(os.path.join(out_dir, "logo.png"), "PNG")
+            logo_file = "logo.png"
+        except Exception as e:
+            print(f"[brandkit] could not save logo: {e}", flush=True)
+            logo_img = logo_url = None
+    return logo_url, logo_file, brand_colors(_meta(soup, "theme-color"), logo_img)
+
+
+# ------------------------------------------------------------------ main entries
+
+def _fetch_page(f, url):
+    try:
+        r = f.get(url, MAX_PAGE)
+    except BrandKitError as e:
+        if str(e) == "robots":
+            raise BrandKitError("This website's robots.txt does not allow automatic access to that page. "
+                                "Please upload photos instead.")
+        raise
+    except httpx.HTTPError:
+        raise BrandKitError("Could not load the page (timeout or connection error). Please upload photos instead.")
+    body_start = r.text[:4000].lower() if r.content else ""
+    if r.status_code in (401, 403, 429, 503) or "cf-chl" in body_start or "just a moment" in body_start:
+        raise BrandKitError(f"The website blocked automatic access (HTTP {r.status_code}). "
+                            "Please upload photos instead.")
+    if r.status_code >= 400:
+        raise BrandKitError(f"The page returned HTTP {r.status_code}. Is the link correct?")
+    return r
+
+
+def read_site(url, out_dir):
+    """Read a product page, shop homepage or company website. Saves images, thumbnails and logo into out_dir.
+    Returns the kit (see _kit_result). Raises BrandKitError with a message for the user."""
     from bs4 import BeautifulSoup
     url = (url or "").strip()
     if not urlsplit(url).scheme:
         url = "https://" + url
+    os.makedirs(out_dir, exist_ok=True)
     f = _Fetcher()
+    notes = []
     try:
-        try:
-            r = f.get(url, MAX_PAGE)
-        except BrandKitError as e:
-            if str(e) == "robots":
-                raise BrandKitError("This shop's robots.txt does not allow automatic access to that page. "
-                                    "Please upload the product photos instead.")
-            raise
-        except httpx.HTTPError:
-            raise BrandKitError("Could not load the page (timeout or connection error). "
-                                "Please upload the product photos instead.")
-        body_start = r.text[:4000].lower() if r.content else ""
-        if r.status_code in (401, 403, 429, 503) or "cf-chl" in body_start or "just a moment" in body_start:
-            raise BrandKitError(f"The shop blocked automatic access (HTTP {r.status_code}). "
-                                "Please upload the product photos instead.")
-        if r.status_code >= 400:
-            raise BrandKitError(f"The page returned HTTP {r.status_code}. Is the link correct?")
-        base = r.final_url
-        soup = BeautifulSoup(r.text, "lxml")
-
+        r = _fetch_page(f, url)
+        base, text = r.final_url, r.text
+        soup = BeautifulSoup(text, "lxml")
         ld = _ld_objects(soup)
-        product = next((o for o in ld if _types(o) & {"product", "productgroup"} and o.get("name")), {})
-        name = _s(product.get("name")) or _meta(soup, "og:title", "twitter:title") or \
-            (soup.title.string.strip() if soup.title and soup.title.string else "")
-        desc = _s(product.get("description")) or _meta(soup, "og:description", "description", "twitter:description")
-        price, currency = _offer(product)
-        if not price:
-            price = _meta(soup, "product:price:amount", "og:price:amount")
-            currency = _meta(soup, "product:price:currency", "og:price:currency")
-        brand = _s(product.get("brand"))
-        crumbs = []                                   # breadcrumbs help the planner pick the category
-        for o in ld:
-            if "breadcrumblist" in _types(o) and isinstance(o.get("itemListElement"), list):
-                for it in o["itemListElement"]:
-                    if isinstance(it, dict):
-                        nm = _s(it.get("name")) or (_s(it["item"].get("name")) if isinstance(it.get("item"), dict) else None)
-                        if nm:
-                            crumbs.append(nm)
-                break
-        category = " > ".join(x for x in [_s(product.get("category"))] + crumbs[:-1] if x)[:200] or None
+        html_product = _html_product(soup, base, ld)
+        site = _site_info(soup, base, ld, product_page=html_product is not None)
+        currency = None
+        products, single, source = [], False, "html"
 
-        # ---- product images: JSON-LD + the product gallery markup, then og:image / twitter:image / image_src
-        alts = _ld_image_alts(product.get("image"))
-        cands = [(u, alts.get(u, "")) for u in _images_of(product.get("image"))]
-        cands += _gallery_images(soup)
-        cands += [(x, "") for x in (_meta(soup, "og:image", "og:image:secure_url"), _meta(soup, "twitter:image")) if x]
-        link = soup.find("link", rel=lambda r_: r_ and "image_src" in r_)
-        if link and link.get("href"):
-            cands.append((link["href"], ""))
-        by_key, order = {}, []                    # one entry per image; the unsized (biggest) URL wins
-        for c, alt in cands:
-            u = urljoin(base, c.strip())
-            if not u.startswith("http"):
-                continue
-            k = _image_key(u)
-            if k not in by_key:
-                by_key[k] = [u, alt]
-                order.append(k)
+        # (a) shop APIs
+        if _is_shopify(text, r.headers):
+            currency = _shopify_currency(text) or _meta(soup, "og:price:currency", "product:price:currency")
+            products, single = _shopify(f, base, currency)
+            source = "shopify"
+            notes.append(f"Shopify shop: {len(products)} product(s) from its public product list."
+                         if products else "Shopify shop, but its product list was not available.")
+        elif _is_woo(text):
+            slug = urlsplit(base).path.rstrip("/").rsplit("/", 1)[-1] if html_product else None
+            products = _woo(f, base, slug)
+            single = bool(slug and products)
+            source = "woocommerce"
+            notes.append(f"WooCommerce shop: {len(products)} product(s) from its Store API." if products
+                         else "WooCommerce shop, but its Store API was not available.")
+        if single and products and html_product:      # API data is exact; keep the page's gallery as extra
+            products[0]["images"] = (products[0]["images"] + [i for i in html_product["images"]
+                                     if i[0] not in {u for u, _ in products[0]["images"]}])[:MAX_IMAGES]
+
+        # (b) HTML
+        if not products:
+            if html_product:
+                products, single, source = [html_product], True, "html"
+                notes.append("Product page read from its HTML.")
             else:
-                if _sized(by_key[k][0]) and not _sized(u):
-                    by_key[k][0] = u
-                by_key[k][1] = by_key[k][1] or alt
-        urls = [by_key[k] for k in order]
+                products = _product_links(soup, base, ld)
+                if products:
+                    source = "html"
+                    notes.append(f"Homepage: {len(products)} product/service link(s) found.")
 
-        # each image is saved to disk right away: never more than one decoded bitmap in RAM (2 GB server)
-        os.makedirs(out_dir, exist_ok=True)
-        images = []
-        for u, alt in urls[:MAX_CANDIDATES]:
-            if len(images) >= MAX_IMAGES:
-                break
-            try:
-                ir = f.get(u, MAX_IMAGE)
-                if ir.status_code != 200:
-                    continue
-                img = _open_image(ir.content)
-                del ir
-            except Exception as e:                 # robots-disallowed, not an image, too big, ...
-                print(f"[brandkit] skip image {u[:120]}: {e}", flush=True)
-                continue
-            if min(img.size) < MIN_SIDE:
-                continue
-            try:
-                path = _save(img, os.path.join(out_dir, f"img_{len(images)}"))
-            except Exception as e:
-                print(f"[brandkit] could not save image {u[:120]}: {e}", flush=True)
-                continue
-            images.append({"source_url": u, "file": os.path.basename(path), "width": img.width,
-                           "height": img.height, "alt": (alt or "")[:200]})
-            del img
+        # (c) headless browser, only if nothing was found
+        if not products and not site["site_images"]:
+            if not _enough_memory():
+                notes.append("The server is busy, so the page was not rendered in a browser. Try again in a minute.")
+            else:
+                rendered = _render(base)
+                if rendered:
+                    source = "browser"
+                    rsoup = BeautifulSoup(rendered.get("html") or "", "lxml")
+                    rld = _ld_objects(rsoup)
+                    rtext = rendered.get("text") or ""
+                    currency = currency or _currency_from_text(rtext)
+                    html_product = _html_product(rsoup, base, rld)
+                    products = [html_product] if html_product else _json_products(
+                        [j["body"] for j in rendered.get("json") or []], base, currency)
+                    single = bool(html_product)
+                    if not products:
+                        products = _product_links(rsoup, base, rld)
+                    slogan, offer = _info_from_text(rtext)
+                    site["slogan"] = site["slogan"] or slogan
+                    site["offer"] = site["offer"] or offer
+                    if not site["company"]:
+                        site["company"] = _company_from_title(rendered.get("title"), urlsplit(base).netloc)
+                    notes.append("Read with a browser (the site is a JavaScript app)"
+                                 + (f", clicked '{rendered['clicked']}'" if rendered.get("clicked") else "")
+                                 + f": {len(products)} product(s) found.")
+                else:
+                    notes.append("The page could not be rendered in a browser.")
 
-        # ---- logo + colours
-        logo_img, logo_url, logo_file = None, None, None
-        for u in _logo_candidates(soup, base, ld)[:6]:
-            try:
-                lr = f.get(u, MAX_IMAGE)
-                if lr.status_code != 200:
-                    continue
-                cand = _open_image(lr.content, max_side=800)
-            except Exception:
-                continue
-            if max(cand.size) < 48:               # tiny favicon: useless for colours and as a logo
-                continue
-            logo_img, logo_url = cand, u
-            break
-        if logo_img is not None:
-            try:
-                logo_img = logo_img.convert("RGBA")
-                logo_img.save(os.path.join(out_dir, "logo.png"), "PNG")
-                logo_file = "logo.png"
-            except Exception as e:
-                print(f"[brandkit] could not save logo: {e}", flush=True)
-                logo_img = logo_url = None
-        colors = brand_colors(_meta(soup, "theme-color"), logo_img)
-
-        return {
-            "url": base,
-            "name": (name or "").strip()[:200],
-            "brand": (brand or "").strip()[:100] or None,
-            "description": (desc or "").strip()[:1000],
-            "category": category,
-            "price": price,
-            "currency": currency,
-            "price_text": _fmt_price(price, currency),
-            "images": images,
-            "logo_url": logo_url,
-            "logo_file": logo_file,
-            "colors": colors,
-        }
+        logo_url, logo_file, colors = _logo_and_colors(f, soup, base, ld, out_dir)
+        site_imgs = _save_images(f, site["site_images"], out_dir, "site", MAX_SITE_IMAGES)
+        products = products[:MAX_PRODUCTS]
+        kit = {"url": base, "source": source, "notes": notes, "company": site["company"],
+               "slogan": site["slogan"], "offer": site["offer"], "site_description": site["description"],
+               "currency": currency, "logo_url": logo_url, "logo_file": logo_file, "colors": colors,
+               "site_images": site_imgs, "products": [], "selected": None, "images": list(site_imgs)}
+        if len(products) == 1 or single:
+            _select(f, kit, products[0], out_dir)
+        elif products:
+            _save_thumbs(f, products, out_dir)
+            kit["products"] = products
+        if not products and not site_imgs:
+            notes.append("No products or pictures found: please upload photos.")
+        return _with_legacy_fields(kit)
     finally:
         f.close()
+
+
+def _select(f, kit, product, out_dir):
+    """Make one product the kit's product: download its images (or read its page if we only have a link)."""
+    if not product.get("price") and product.get("url") and len(product.get("images") or []) <= 1:
+        try:                                        # a link from a homepage: read the product page itself
+            from bs4 import BeautifulSoup
+            r = _fetch_page(f, product["url"])
+            soup = BeautifulSoup(r.text, "lxml")
+            page = _html_product(soup, r.final_url, _ld_objects(soup))
+            if page:
+                product = {**page, "name": page["name"] or product["name"],
+                           "images": page["images"] or product["images"]}
+        except BrandKitError as e:
+            kit["notes"].append(f"Could not read {product['url']}: {e}")
+    for name in os.listdir(out_dir):                # images of a previously picked product
+        if name.startswith("img_"):
+            os.remove(os.path.join(out_dir, name))
+    imgs = _save_images(f, product.get("images") or [], out_dir, "img", MAX_IMAGES)
+    kit["selected"] = {k: v for k, v in product.items() if k not in ("images", "thumb")}
+    kit["images"] = imgs + list(kit.get("site_images") or [])
+    return kit
+
+
+def select_product(kit, index, out_dir):
+    """The user picked product number `index` from the kit's product list."""
+    if not 0 <= index < len(kit.get("products") or []):
+        raise BrandKitError("Unknown product.")
+    f = _Fetcher()
+    try:
+        _select(f, kit, kit["products"][index], out_dir)
+        kit["selected_index"] = index
+        return _with_legacy_fields(kit)
+    finally:
+        f.close()
+
+
+def _with_legacy_fields(kit):
+    """Fields the planner, director and end card already read (name, price_text, brand, ...)."""
+    p = kit.get("selected") or {}
+    kit.update(name=p.get("name") or "", brand=p.get("brand") or kit.get("company"),
+               description=p.get("description") or kit.get("site_description") or "",
+               category=p.get("category"), price=p.get("price"),
+               currency=p.get("currency") or kit.get("currency"), price_text=p.get("price_text"),
+               regular_price_text=p.get("regular_price_text"), discount=p.get("discount"))
+    return kit
+
+
+def from_product_url(url, out_dir):
+    """Old name, kept for callers that read one product page."""
+    return read_site(url, out_dir)
 
 
 def new_kit_dir(data_dir, keep_days=3):

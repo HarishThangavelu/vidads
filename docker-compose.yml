@@ -5,6 +5,15 @@ services:
     volumes:
       - ./data:/data
     restart: unless-stopped
+  renderer:                   # headless browser, last resort for brand-kit reading (JavaScript-only sites)
+    build: ./renderer
+    mem_limit: 600m           # hard cap: Chromium can never take the app down
+    memswap_limit: 600m       # no swap for it either
+    pids_limit: 200
+    shm_size: 64m
+    read_only: false
+    restart: unless-stopped   # if it is killed for using too much memory, it comes back
+    # no ports: reachable only from the app over the internal network (http://renderer:9000)
   caddy:                      # automatic HTTPS for your subdomain
     image: caddy:2
     ports: ["80:80", "443:443"]

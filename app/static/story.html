@@ -23,7 +23,9 @@
   button:disabled { opacity:.5; cursor:wait; }
   button.ghost { background:#0c0e12; color:var(--text); border:1px solid var(--line); font-weight:600; font-size:14px; padding:7px 11px; border-radius:8px; }
   button.ghost:hover:not(:disabled) { border-color:var(--accent); }
-  .hint { font-size:13px; color:var(--muted); } .err { color:var(--err); font-size:14px; } .warn { color:var(--warn); font-size:14px; }
+  .hint { font-size:13px; color:var(--muted); }
+  .linkidea { display:grid; gap:16px; grid-template-columns:minmax(0,3fr) minmax(0,2fr); }
+  @media (max-width:700px) { .linkidea { grid-template-columns:1fr; } } .err { color:var(--err); font-size:14px; } .warn { color:var(--warn); font-size:14px; }
   .linkrow { display:flex; gap:8px; flex-wrap:wrap; } .linkrow input { flex:1 1 260px; min-width:0; }
   #kit { border:1px dashed var(--line); border-radius:10px; padding:14px; display:grid; gap:10px; }
   .pics { display:flex; gap:10px; flex-wrap:wrap; }
@@ -74,16 +76,29 @@
   <p class="nav"><a href="/">← Quick ads (5–10 s)</a></p>
 
   <form id="f">
-    <label>Brand / customer<input name="brand" required placeholder="e.g. omveda"></label>
+    <label>Brand / customer<input name="brand" placeholder="e.g. nexorg"></label>
     <label>Language
       <select name="lang"><option value="de">German</option><option value="en">English</option></select></label>
     <label>Length
       <select name="total_s"><option value="15">15 s (3 shots)</option><option value="30" selected>30 s (6 shots)</option><option value="45">45 s (9 shots)</option></select></label>
-    <label>Brief (optional, a few words)<input name="brief" maxlength="100" placeholder="e.g. Pizza-Abend, Black Friday"></label>
-    <label class="wide">Product page link
-      <span class="linkrow"><input id="url" type="url" placeholder="https://shop.example.com/products/..." autocomplete="off">
-      <button type="button" id="load">Load product</button></span></label>
-    <div id="kit" class="wide" hidden></div>
+    <div class="wide linkidea">
+      <label>Website or product link (optional): fills in products, prices, logo, colours and the current offer
+        <span class="linkrow"><input id="url" type="url" placeholder="https://shop.example.com/" autocomplete="off">
+        <button type="button" id="load">Load</button></span></label>
+      <label>Your idea (optional)<textarea name="idea" rows="2" maxlength="400" placeholder="e.g. Pizza-Abend, show where it comes from, Black Friday"></textarea></label>
+    </div>
+    <div id="kit" hidden></div>
+    <fieldset class="wide details"><legend>Ad details: filled in from the website, all editable, all optional</legend>
+      <label>Company<input name="company" maxlength="80" placeholder="e.g. Nexorg"></label>
+      <label>Product name<input name="product_name" maxlength="150" placeholder="e.g. Nexorg Smart Bottle"></label>
+      <label>Price<input name="price" maxlength="30" placeholder="e.g. 24,90 €"></label>
+      <label>Sale price <span class="hint">if reduced</span><input name="sale_price" maxlength="30" placeholder="e.g. 19,90 €"></label>
+      <label>Current offer<input name="offer" maxlength="200" placeholder="e.g. Free delivery from 30 €"></label>
+      <label>Slogan<input name="slogan" maxlength="120" placeholder="e.g. Smart tools for everyday life"></label>
+      <label>Brand colours <span class="sws" id="sws"></span><input name="colors" maxlength="40" placeholder="#0f6838, #f5b83d"></label>
+      <label>Logo <span id="logoprev"></span><input type="file" name="logo" accept="image/png,image/jpeg,image/webp"></label>
+    </fieldset>
+
     <label class="wide">Extra photos (optional) <span class="hint">added after the picked images</span>
       <input type="file" id="photos" accept="image/png,image/jpeg,image/webp" multiple></label>
     <button class="wide" id="go">Write storyboard</button>
@@ -94,12 +109,12 @@
   <section id="board" hidden></section>
 </main>
 
+<script src="/static/kit.js"></script>
 <script>
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const words = s => (s || '').trim().split(/\s+/).filter(Boolean).length;
 const KIND = { story:'Story', product:'Product', endcard:'End card' };
-let kit = null, picked = [], pack = null;     // picked: kit file names in click order
 let sb = null, pollTimer = null;
 
 async function api(url, opts = {}) {
@@ -110,53 +125,19 @@ async function api(url, opts = {}) {
 }
 const jsonOpts = (method, body) => ({ method, headers:{'Content-Type':'application/json'}, body:JSON.stringify(body) });
 
-// ---------------------------------------------------------------- product page + image picking
-$('#load').addEventListener('click', async () => {
-  const url = $('#url').value.trim(); if (!url) { $('#url').focus(); return; }
-  const btn = $('#load'); btn.disabled = true; btn.textContent = 'Loading…';
-  $('#kit').hidden = false; $('#kit').innerHTML = '<span class="hint">Reading the product page (up to 30 s)…</span>';
-  try {
-    kit = await api('/api/brandkit', jsonOpts('POST', { url, brand: $('input[name=brand]').value.trim() || null }));
-    picked = kit.images.map(im => im.file); pack = picked[0] || null;     // default: all images, first = packshot
-    if (!$('input[name=brand]').value.trim() && kit.brand) $('input[name=brand]').value = kit.brand;
-    renderKit();
-  } catch (e) { kit = null; picked = []; pack = null; $('#kit').innerHTML = `<span class="err">${esc(e.message)}</span>`; }
-  finally { btn.disabled = false; btn.textContent = 'Load product'; }
-});
-
-function renderKit() {
-  if (!kit) return;
-  $('#kit').innerHTML = `<div><strong>${esc(kit.name || 'Product')}</strong> ${kit.price_text ? `<span class="hint">· ${esc(kit.price_text)}</span>` : ''}</div>
-    ${kit.images.length ? `<span class="hint">Click images to use them (the number is the order). ★ marks the <b>packshot</b>: the main product image used in product shots and on the end card.</span>
-    <div class="pics">${kit.images.map(im => {
-      const n = picked.indexOf(im.file);
-      return `<div class="pic ${n >= 0 ? 'sel' : ''} ${im.file === pack ? 'pack' : ''}" data-file="${esc(im.file)}">
-        <button type="button" class="im" title="${esc(im.alt || '')}"><img src="${esc(im.url)}" alt="${esc(im.alt || '')}"></button>
-        ${n >= 0 ? `<span class="no">${n + 1}</span>` : ''}
-        <span class="star" title="Use as packshot">★</span>
-        <div class="alt">${esc(im.alt || '')}</div></div>`; }).join('')}</div>
-    <span class="hint">${picked.length} of ${kit.images.length} images picked.</span>`
-    : '<span class="err">No product images found on that page: please upload photos below.</span>'}`;
-  $('#kit').querySelectorAll('.pic').forEach(el => {
-    const f = el.dataset.file;
-    el.querySelector('.im').addEventListener('click', () => {
-      const i = picked.indexOf(f);
-      if (i >= 0) { picked.splice(i, 1); if (pack === f) pack = picked[0] || null; }
-      else { picked.push(f); if (!pack) pack = f; }
-      renderKit();
-    });
-    el.querySelector('.star').addEventListener('click', () => { if (!picked.includes(f)) picked.push(f); pack = f; renderKit(); });
-  });
-}
+// ---------------------------------------------------------------- website + pictures (shared, /static/kit.js)
+Kit.init({ max: 12, packshot: true });
 
 $('#f').addEventListener('submit', async e => {
   e.preventDefault();
   const fd = new FormData(e.target);
   const files = [...$('#photos').files].filter(f => f.size);
-  if (!picked.length && !files.length) { $('#fstatus').textContent = 'Load a product page and pick images, or upload photos.'; return; }
-  if (kit) { fd.append('kit_id', kit.kit_id); fd.append('kit_images', picked.join(',')); }
+  if (!Kit.count() && !files.length) { $('#fstatus').textContent = 'Load a website and pick pictures, or upload photos.'; return; }
+  if (!fd.get('brand').trim() && !fd.get('company').trim()) { $('#fstatus').textContent = 'Please fill in the brand / customer (or the company).'; return; }
+  if (!fd.get('logo') || !fd.get('logo').size) fd.delete('logo');
+  Kit.append(fd);
   files.slice(0, 12).forEach(f => fd.append('photo', f));
-  fd.append('packshot', pack && picked.includes(pack) ? pack : (picked.length ? picked[0] : 'upload:0'));
+  if (!fd.get('packshot')) fd.append('packshot', Kit.count() ? '' : 'upload:0');
   $('#go').disabled = true; $('#fstatus').textContent = 'Uploading…';
   try {
     const j = await api('/api/storyboards', { method:'POST', body:fd });

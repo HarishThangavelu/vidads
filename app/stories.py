@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from PIL import Image
 from pydantic import BaseModel
 
-from . import db, director, editor, gemini, pipeline, templates, workqueue
+from . import db, details, director, editor, gemini, pipeline, templates, workqueue
 from .auth import auth, current_client
 
 MAX_STORYBOARDS_PER_DAY = int(os.environ.get("MAX_STORYBOARDS_PER_DAY", "30"))  # director calls per day
@@ -123,7 +123,7 @@ def story_page(user=Depends(auth)):
 
 @router.post("/api/storyboards")
 async def create_storyboard(
-    brand: str = Form(...),
+    brand: str = Form(""),
     lang: str = Form("de"),
     total_s: int = Form(30),
     brief: str = Form(""),
@@ -131,15 +131,20 @@ async def create_storyboard(
     kit_images: str = Form(""),              # comma-separated kit file names, in the order the user picked
     packshot: str = Form(""),                # a kit file name, or "upload:N"
     photo: list[UploadFile] | None = File(None),
+    logo: UploadFile | None = File(None),    # replaces the website's logo
+    company: str = Form(""), product_name: str = Form(""), price: str = Form(""), sale_price: str = Form(""),
+    offer: str = Form(""), slogan: str = Form(""), colors: str = Form(""), idea: str = Form(""),
     client=Depends(current_client),
 ):
     _check_ai()
     _check_limit()
     if total_s not in director.LENGTHS:
         raise HTTPException(400, "Length must be 15, 30 or 45 seconds.")
-    brief = " ".join((brief or "").split())
-    if len(brief.split()) > 12:
-        raise HTTPException(400, "Keep the brief short (max 12 words).")
+    det = details.clean(company, product_name, price, sale_price, offer, slogan, colors, idea or brief)
+    brief = det["idea"]                      # "Your idea" (the old short brief goes the same way)
+    brand = brand or det["company"]
+    if not brand.strip():
+        raise HTTPException(400, "Please fill in the brand / customer.")
     kit, kit_d = _kit(kit_id)
     picked = [n.strip() for n in kit_images.split(",") if n.strip()] if kit else []
     kit_by_file = {im["file"]: im for im in (kit or {}).get("images", [])}
@@ -154,9 +159,11 @@ async def create_storyboard(
             raise HTTPException(400, "Photo too large (max 10 MB).")
         upload_data.append(data)
 
+    logo_data = await logo.read() if logo is not None and logo.filename else None
+    if logo_data and len(logo_data) > 5 * 1024 * 1024:
+        raise HTTPException(400, "Logo too large (max 5 MB).")
     brand = brand.strip().lower()[:60]
-    product = {k: kit.get(k) for k in ("url", "name", "brand", "description", "category", "price_text", "colors")} \
-        if kit else {}
+    product = details.product_info(kit, det)
     sb_id = db.run("INSERT INTO storyboards(client_id, brand, kit_id, brief, lang, total_s, product_json) "
                    "VALUES(?,?,?,?,?,?,?)", (client, brand, kit_id if kit else None, brief,
                                              lang if lang in ("de", "en") else "de", total_s,
@@ -178,7 +185,11 @@ async def create_storyboard(
             if packshot == f"upload:{i}":
                 pack_file = new
         pack_file = pack_file or images[0]["file"]
-        if kit and kit.get("logo_file") and os.path.exists(os.path.join(kit_d, kit["logo_file"])):
+        if logo_data:
+            from PIL import Image
+            import io as _io
+            Image.open(_io.BytesIO(logo_data)).convert("RGBA").save(os.path.join(d, "logo.png"), "PNG")
+        elif kit and kit.get("logo_file") and os.path.exists(os.path.join(kit_d, kit["logo_file"])):
             shutil.copyfile(os.path.join(kit_d, kit["logo_file"]), os.path.join(d, "logo.png"))
         db.run("UPDATE storyboards SET images_json=?, packshot=? WHERE id=?",
                (json.dumps(images, ensure_ascii=False), pack_file, sb_id))

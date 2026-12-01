@@ -170,7 +170,7 @@ def _call_with_retries(fn, tries=3):
             time.sleep(wait)
 
 
-def fallback_plans(words, lang, n):
+def fallback_plans(words, lang, n, subline=None):
     """No LLM available: simple plans from the customer's own words, so a template job still delivers."""
     w = " ".join((words or "").split())
     de = lang != "en"
@@ -180,13 +180,13 @@ def fallback_plans(words, lang, n):
     out = []
     for i in range(n):
         t = TEMPLATE_ORDER[i % len(TEMPLATE_ORDER)]
-        out.append({"style": t.capitalize(), "template": t, "headline": w, "subline": sub[t],
+        out.append({"style": t.capitalize(), "template": t, "headline": w, "subline": subline or sub[t],
                     "voiceover": "", "badge": "", "product_label": "the product", "scene_prompt": "",
                     "motion_prompt": "", "category": "other", "_fallback": True})
     return out
 
 
-def plan_ads(words, photo_bytes, photo_mime, lang, n, memory, _retry=True, product=None, badge=None):
+def plan_ads(words, photo_bytes, photo_mime, lang, n, memory, _retry=True, product=None, badge=None, idea=None):
     """product: optional product page info (name, description, category, price) from the brand kit."""
     language = {"de": "German", "en": "English"}.get(lang, "German")
     user_text = (
@@ -199,8 +199,11 @@ def plan_ads(words, photo_bytes, photo_mime, lang, n, memory, _retry=True, produ
     )
     if badge:
         user_text += f"Price/discount badge shown in the video: {badge!r} (use it as the badge, copy fits it)\n"
+    if idea:
+        user_text += (f"The customer's idea for this ad (follow it): {idea!r}\n"
+                      "Never invent prices or discounts; only use the ones in the product info, badge or idea.\n")
     if product:
-        info = {k: product.get(k) for k in ("name", "brand", "category", "price_text", "description")
+        info = {k: product.get(k) for k in ("name", "brand", "category", "price_text", "regular_price_text", "discount", "offer", "slogan", "description")
                 if product.get(k)}
         if info.get("description"):
             info["description"] = info["description"][:500]
@@ -263,7 +266,8 @@ def plan_ads(words, photo_bytes, photo_mime, lang, n, memory, _retry=True, produ
         except (json.JSONDecodeError, KeyError, TypeError):
             if _retry:
                 print(f"plan_ads: bad JSON ({e}), asking the LLM again", flush=True)
-                return plan_ads(words, photo_bytes, photo_mime, lang, n, memory, _retry=False, product=product, badge=badge)
+                return plan_ads(words, photo_bytes, photo_mime, lang, n, memory, _retry=False, product=product,
+                                badge=badge, idea=idea)
             raise RuntimeError(f"Planner returned invalid JSON: {e}") from e
     if not variants:
         raise RuntimeError("Planner returned zero variants")

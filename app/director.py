@@ -50,9 +50,11 @@ from your English prompt, then we stitch the shots, add captions, one voiceover 
 
 Rules:
 - First decide the product category, then tell a life-cycle or problem->solution story that fits it.
-- If the customer gives a brief (e.g. "Pizza-Abend", "Black Friday", "Neu"), the ad is about it: show it in at
-  least one shot (e.g. "Pizza-Abend" -> a shot of the dish being enjoyed at a pizza evening) and let the
-  captions and voiceover pick it up. Never invent discounts or prices; only use ones in the brief.
+- If the customer gives an idea (e.g. "Pizza-Abend", "Black Friday", "show our free delivery"), the ad is about
+  it: show it in at least one shot (e.g. "Pizza-Abend" -> a shot of the dish being enjoyed at a pizza evening)
+  and let the captions and voiceover pick it up. Never invent discounts or prices; only use the ones in the
+  product info (price_text, regular_price_text, discount, offer) or in the idea. A current "offer" or a
+  "slogan" from the product info may be used in captions or the voiceover.
 - kind "story": a scene WITHOUT the product or its packaging. kind "product": the real product (packshot).
   kind "endcard": the last shot only, it is rendered by us (packshot + logo + price + call to action).
 - Use exactly ONE or TWO "product" shots, never more. In product shots the product stands still or moves very
@@ -238,12 +240,12 @@ def repair(shots, n, packshot_no, n_images):
 
 def _context(product, brief, lang, memory, images, packshot_file):
     language = {"de": "German", "en": "English"}.get(lang, "German")
-    info = {k: product.get(k) for k in ("name", "brand", "category", "price_text", "description") if product.get(k)}
+    info = {k: product.get(k) for k in ("name", "brand", "category", "price_text", "regular_price_text", "discount", "offer", "slogan", "description") if product.get(k)}
     if info.get("description"):
         info["description"] = info["description"][:900]
     lines = [f"Language for captions and voiceover: {language}",
              f"Product info from the shop page: {json.dumps(info, ensure_ascii=False) if info else '(none)'}",
-             f"Words from the customer (optional brief): {brief!r}" if brief else "No brief from the customer.",
+             f"The customer's idea for this ad (follow it): {brief!r}" if brief else "No idea from the customer.",
              f"Brand notes: {memory.get('notes') or '(none)'}"]
     if memory.get("liked"):
         lines.append("Styles this brand liked before: "

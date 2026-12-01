@@ -42,6 +42,8 @@
   .thumbs button.sel { border-color:var(--accent); }
   .thumbs img { width:100%; height:100%; object-fit:contain; display:block; }
   .hint { font-size:13px; color:var(--muted); }
+  .linkidea { display:grid; gap:16px; grid-template-columns:minmax(0,3fr) minmax(0,2fr); }
+  @media (max-width:700px) { .linkidea { grid-template-columns:1fr; } }
 </style>
 </head>
 <body>
@@ -52,24 +54,36 @@
   <p class="sub">Product photo + 3–4 words → ready-to-post vertical video ads. · <a href="/story" style="color:var(--accent)">New: 30 s story ad →</a></p>
 
   <form id="f">
-    <label>Brand / customer<input name="brand" required placeholder="e.g. omveda"></label>
-    <label>3–4 words<input name="words" required placeholder="Black Friday 30% off"></label>
+    <label>Brand / customer<input name="brand" placeholder="e.g. nexorg"></label>
+    <label>3–4 words <span class="hint">optional with a product name or offer</span><input name="words" placeholder="Black Friday 30% off"></label>
     <label>Language
       <select name="lang"><option value="de">German</option><option value="en">English</option></select></label>
     <label>Length
       <select name="duration"><option value="5">5 seconds</option><option value="10">10 seconds</option></select></label>
-    <label class="wide">Product page link (optional): loads product photo, name, price, logo and brand colours
-      <span class="linkrow"><input id="url" type="url" placeholder="https://shop.example.com/products/..." autocomplete="off">
-      <button type="button" id="load">Load product</button></span></label>
+    <div class="wide linkidea">
+      <label>Website or product link (optional): fills in products, prices, logo, colours and the current offer
+        <span class="linkrow"><input id="url" type="url" placeholder="https://shop.example.com/" autocomplete="off">
+        <button type="button" id="load">Load</button></span></label>
+      <label>Your idea (optional)<textarea name="idea" rows="2" maxlength="400" placeholder="e.g. show the free delivery, cosy breakfast mood, for Black Friday"></textarea></label>
+    </div>
     <div id="kit" hidden></div>
-    <label>Product photo(s) <span class="hint" id="photohint">up to 5, the first is used</span>
+    <fieldset class="wide details"><legend>Ad details: filled in from the website, all editable, all optional</legend>
+      <label>Company<input name="company" maxlength="80" placeholder="e.g. Nexorg"></label>
+      <label>Product name<input name="product_name" maxlength="150" placeholder="e.g. Nexorg Smart Bottle"></label>
+      <label>Price<input name="price" maxlength="30" placeholder="e.g. 24,90 €"></label>
+      <label>Sale price <span class="hint">if reduced</span><input name="sale_price" maxlength="30" placeholder="e.g. 19,90 €"></label>
+      <label>Current offer<input name="offer" maxlength="200" placeholder="e.g. Free delivery from 30 €"></label>
+      <label>Slogan<input name="slogan" maxlength="120" placeholder="e.g. Smart tools for everyday life"></label>
+      <label>Brand colours <span class="sws" id="sws"></span><input name="colors" maxlength="40" placeholder="#0f6838, #f5b83d"></label>
+      <label>Logo <span id="logoprev"></span><input type="file" name="logo" accept="image/png,image/jpeg,image/webp"></label>
+    </fieldset>
+    <label>Product photo(s) <span class="hint">up to 5 together with picked pictures; the 3 ads use them in turn</span>
       <input type="file" name="photo" accept="image/png,image/jpeg,image/webp" multiple></label>
     <label>Discount / price badge (optional)<input name="badge" maxlength="14" placeholder="-30%"></label>
     <label>Own video clip (optional, mp4) <span class="hint">e.g. from Kling or Wan: used instead of the templates</span>
       <input type="file" name="clip" accept="video/mp4,video/quicktime,video/webm,video/x-m4v,.mp4,.mov,.m4v,.webm"></label>
-    <label>Logo (optional, PNG)<input type="file" name="logo" accept="image/png"></label>
     <label class="wide">Brand notes (optional, remembered): style rules for this customer
-      <textarea id="notes" placeholder="calm and premium, natural Ayurvedic look, gold and dark green, no loud music"></textarea></label>
+      <textarea id="notes" placeholder="clean and modern, bright colours, upbeat music, no slang"></textarea></label>
     <button class="wide" id="go">Create ads</button>
   </form>
 
@@ -77,6 +91,7 @@
   <div id="grid"></div>
 </main>
 
+<script src="/static/kit.js"></script>
 <script>
 const $ = s => document.querySelector(s);
 const STATUS = { queued:"Waiting…", planning:"Writing the ad ideas…", generating:"Creating videos (2–5 min)…",
@@ -90,58 +105,26 @@ $('input[name=brand]').addEventListener('change', async e => {
     if (m.liked.length) $('#status').textContent = `Remembering ${m.liked.length} ad(s) this brand liked.`; }
 });
 
-let kit = null, kitImage = null;
-$('#load').addEventListener('click', async () => {
-  const url = $('#url').value.trim(); if (!url) { $('#url').focus(); return; }
-  const btn = $('#load'); btn.disabled = true; btn.textContent = 'Loading…';
-  $('#kit').hidden = false; $('#kit').innerHTML = '<span class="hint">Reading the product page (up to 30 s)…</span>';
-  try {
-    const r = await fetch('/api/brandkit', { method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({ url, brand: $('input[name=brand]').value.trim() || null }) });
-    const j = await r.json();
-    if (!r.ok) { kit = kitImage = null; $('#kit').innerHTML = `<span class="err">${esc(typeof j.detail === 'string' ? j.detail : 'Could not read that page.')}</span>`; return; }
-    kit = j; kitImage = j.images.length ? j.images[0].file : null;
-    if (!$('input[name=brand]').value.trim() && j.brand) $('input[name=brand]').value = j.brand;
-    if (j.price_text) $('input[name=badge]').placeholder = `-30% or ${j.price_text}`;
-    renderKit();
-  } catch (err) { kit = kitImage = null; $('#kit').innerHTML = `<span class="err">Could not read that page.</span>`; }
-  finally { btn.disabled = false; btn.textContent = 'Load product'; }
-});
-$('#url').addEventListener('input', () => { if (!$('#url').value.trim()) { kit = kitImage = null; $('#kit').hidden = true; } });
-
-function renderKit() {
-  const k = kit;
-  $('#kit').innerHTML = `<div class="head">
-      ${k.logo_url ? `<img src="${esc(k.logo_url)}" alt="logo">` : ''}
-      <div><div class="name">${esc(k.name || 'Product')}</div>
-      ${k.price_text ? `<span class="price">${esc(k.price_text)}</span> ` : ''}
-      ${k.colors.map(c => `<span class="sw" style="background:${esc(c)}" title="${esc(c)}"></span>`).join('')}
-      ${k.colors.length ? '' : '<span class="hint">no brand colours found: colours come from the product</span>'}</div></div>
-    ${k.images.length ? `<span class="hint">Pick the product image to use (no upload needed):</span>
-      <div class="thumbs">${k.images.map(im => `<button type="button" data-file="${esc(im.file)}" class="${im.file===kitImage?'sel':''}">
-        <img src="${esc(im.url)}" alt=""></button>`).join('')}</div>`
-      : '<span class="err">No product images found on that page: please upload a photo.</span>'}`;
-  $('#kit').querySelectorAll('.thumbs button').forEach(b => b.addEventListener('click', () => { kitImage = b.dataset.file; renderKit(); }));
-  $('#photohint').textContent = kitImage ? 'optional: an upload replaces the picked image' : 'up to 5, the first is used';
-}
+Kit.init({ max: 5, badge: true });
 
 $('#f').addEventListener('submit', async e => {
   e.preventDefault();
   const fd = new FormData(e.target);
   if (!fd.get('logo') || !fd.get('logo').size) fd.delete('logo');
   const photos = fd.getAll('photo').filter(f => f && f.size);
-  fd.delete('photo'); photos.slice(0, 5).forEach(f => fd.append('photo', f));
+  fd.delete('photo'); photos.slice(0, Math.max(0, 5 - Kit.count())).forEach(f => fd.append('photo', f));
   const clipFile = fd.get('clip'); if (!clipFile || !clipFile.size) fd.delete('clip');
   if (clipFile && clipFile.size > 100 * 1024 * 1024) { $('#status').textContent = 'Video clip too large (max 100 MB).'; return; }
-  if (!photos.length && !kitImage && !(clipFile && clipFile.size)) { $('#status').textContent = 'Please upload a product photo or load a product page and pick an image.'; return; }
-  if (kit) { fd.append('kit_id', kit.kit_id); if (kitImage) fd.append('kit_image', kitImage); }
+  if (!photos.length && !Kit.count() && !(clipFile && clipFile.size)) { $('#status').textContent = 'Please upload a product photo or load a website and pick a picture.'; return; }
+  Kit.append(fd);
   if (!fd.get('badge')) fd.delete('badge');
+  if (!fd.get('brand').trim() && !fd.get('company').trim()) { $('#status').textContent = 'Please fill in the brand / customer (or the company).'; return; }
   $('#go').disabled = true; $('#grid').innerHTML = ''; $('#status').textContent = 'Uploading…';
-  await fetch('/api/brands/' + encodeURIComponent(fd.get('brand').trim()), {
+  await fetch('/api/brands/' + encodeURIComponent((fd.get('brand').trim() || fd.get('company').trim()).toLowerCase()), {
     method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify({notes:$('#notes').value}) });
   const r = await fetch('/api/jobs', { method:'POST', body:fd });
   const j = await r.json();
-  if (!r.ok) { $('#status').textContent = j.detail || 'Error'; $('#go').disabled = false; return; }
+  if (!r.ok) { $('#status').textContent = typeof j.detail === 'string' ? j.detail : 'Error'; $('#go').disabled = false; return; }
   poll(j.job_id);
 });
 
