@@ -24,6 +24,8 @@ import time
 
 import httpx
 
+from . import gemini
+
 LLM_PROVIDER = os.environ.get("LLM_PROVIDER", "bedrock")
 LLM_MODEL = os.environ.get("LLM_MODEL", "us.amazon.nova-lite-v1:0")
 IMAGE_PROVIDER = os.environ.get("IMAGE_PROVIDER", "nova")
@@ -220,23 +222,16 @@ def plan_ads(words, photo_bytes, photo_mime, lang, n, memory, _retry=True, produ
                                                  "data": base64.b64encode(photo_bytes).decode()}},
                     {"type": "text", "text": user_text}]}])
             text = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
-        elif LLM_PROVIDER == "gemini":  # Google AI Studio key, has a free tier
-
-            from google import genai
-
+        elif LLM_PROVIDER == "gemini":  # paid tier only (app/gemini.py)
             from google.genai import types
-
-            client = genai.Client(api_key=os.environ["GEMINI_API_KEY"], http_options=types.HttpOptions(api_version="v1beta"))  # keep a reference, or it closes mid-request
+            client = gemini.client()  # keep a reference, or it closes mid-request
             resp = client.models.generate_content(
-
                 model=LLM_MODEL,
-
                 contents=[types.Part.from_bytes(data=photo_bytes, mime_type=photo_mime), user_text],
-
                 config=types.GenerateContentConfig(system_instruction=PLAN_SYSTEM, temperature=0.8,
                                                    response_mime_type="application/json",
                                                    response_schema=_plan_schema(n)))
-
+            gemini.log_usage(resp, LLM_MODEL, "planner")
             text = resp.text or ""
 
         else:  # bedrock Converse API: works with Amazon Nova, Claude and other Bedrock models
@@ -400,10 +395,9 @@ def make_scene(photo_bytes, photo_mime, plan):
             raise RuntimeError(f"Nova Canvas: {data.get('error') or 'no image returned'}")
         return base64.b64decode(data["images"][0])
 
-    # gemini / Nano Banana
-    from google import genai
+    # gemini / Nano Banana (paid tier only, app/gemini.py)
     from google.genai import types
-    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"], http_options=types.HttpOptions(api_version="v1beta"))
+    client = gemini.client()
     prompt = (f"Place this exact product, completely unchanged (same label, colours, text), into this scene: "
               f"{plan['scene_prompt']}. Vertical 9:16, product centred in the lower half, no text anywhere.")
     resp = client.models.generate_content(
@@ -411,6 +405,7 @@ def make_scene(photo_bytes, photo_mime, plan):
         contents=[types.Part.from_bytes(data=photo_bytes, mime_type=photo_mime), prompt],
         config=types.GenerateContentConfig(response_modalities=["IMAGE"],
                                            image_config=types.ImageConfig(aspect_ratio="9:16")))
+    gemini.log_usage(resp, IMAGE_MODEL, "scene_image")
     for cand in resp.candidates or []:
         for part in (cand.content.parts if cand.content else []) or []:
             if part.inline_data and part.inline_data.data:

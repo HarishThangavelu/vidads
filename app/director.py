@@ -16,7 +16,7 @@ import re
 
 from PIL import Image
 
-from . import pipeline
+from . import gemini, pipeline
 
 DIRECTOR_PROVIDER = os.environ.get("DIRECTOR_PROVIDER", "gemini")
 DIRECTOR_MODEL = os.environ.get("DIRECTOR_MODEL", "gemini-2.5-flash")
@@ -121,18 +121,17 @@ def _llm(parts, schema, temperature=0.9):
         raise RuntimeError("DIRECTOR_PROVIDER=ollama arrives with the GPU server (Day 3). Use gemini for now.")
     if DIRECTOR_PROVIDER != "gemini":
         raise RuntimeError(f"Unknown DIRECTOR_PROVIDER {DIRECTOR_PROVIDER!r}")
-    from google import genai
     from google.genai import types
 
     contents = [types.Part.from_bytes(data=p[0], mime_type=p[1]) if isinstance(p, tuple) else p for p in parts]
 
     def call():
-        client = genai.Client(api_key=os.environ["GEMINI_API_KEY"],
-                              http_options=types.HttpOptions(api_version="v1beta"))  # keep a reference
+        client = gemini.client()  # paid tier only; keep a reference
         resp = client.models.generate_content(
             model=DIRECTOR_MODEL, contents=contents,
             config=types.GenerateContentConfig(system_instruction=DIRECTOR_SYSTEM, temperature=temperature,
                                                response_mime_type="application/json", response_schema=schema))
+        gemini.log_usage(resp, DIRECTOR_MODEL, "director")
         return resp.text or ""
 
     text = pipeline._call_with_retries(call)

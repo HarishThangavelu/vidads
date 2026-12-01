@@ -81,6 +81,17 @@ CREATE TABLE IF NOT EXISTS usage (           -- counted actions for daily limits
     kind TEXT NOT NULL,                      -- storyboard | rethink
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+CREATE TABLE IF NOT EXISTS llm_usage (       -- tokens per LLM/image call (cost on the admin page later)
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    client_id TEXT NOT NULL DEFAULT 'admin',
+    provider TEXT NOT NULL,                  -- gemini
+    model TEXT NOT NULL,
+    purpose TEXT NOT NULL,                   -- planner | scene_image | director
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    thinking_tokens INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 """
 
 
