@@ -47,6 +47,8 @@
 <body>
 <main>
   <h1>Ad<span>Gen</span></h1>
+  <div id="aibanner" hidden style="margin:10px 0 4px;padding:10px 14px;border:1px solid #ffcc80;border-radius:10px;color:#ffcc80;font-size:14px"></div>
+  <script>fetch('/api/status').then(r => r.ok ? r.json() : null).then(s => { if (s && s.ai_paused) { const b = document.getElementById('aibanner'); b.textContent = '⚠ ' + s.message; b.hidden = false; } }).catch(() => {});</script>
   <p class="sub">Product photo + 3–4 words → ready-to-post vertical video ads. · <a href="/story" style="color:var(--accent)">New: 30 s story ad →</a></p>
 
   <form id="f">
@@ -147,6 +149,7 @@ async function poll(id) {
   const r = await fetch('/api/jobs/' + id); const job = await r.json();
   $('#status').textContent = job.status === 'error' ? 'Error: ' + job.error : STATUS[job.status] || job.status;
   if (job.status === 'queued' && job.jobs_ahead) $('#status').textContent = `Waiting… ${job.jobs_ahead} job(s) ahead of yours.`;
+  if (job.notice) $('#status').textContent += '  ·  ' + job.notice;
   render(job.variants);
   const busy = job.status !== 'error' && (job.status !== 'done' || job.variants.some(v => !['done','error'].includes(v.status)));
   if (busy) setTimeout(() => poll(id), 4000); else { $('#go').disabled = false;

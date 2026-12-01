@@ -68,6 +68,8 @@
 <body>
 <main>
   <h1>Ad<span>Gen</span> story ad</h1>
+  <div id="aibanner" hidden style="margin:10px 0 4px;padding:10px 14px;border:1px solid #ffcc80;border-radius:10px;color:#ffcc80;font-size:14px"></div>
+  <script>fetch('/api/status').then(r => r.ok ? r.json() : null).then(s => { if (s && s.ai_paused) { const b = document.getElementById('aibanner'); b.textContent = '⚠ ' + s.message; b.hidden = false; } }).catch(() => {});</script>
   <p class="sub">Product page → AI storyboard of 5-second shots → you review it → 15–45 s video. Nothing is rendered before you approve.</p>
   <p class="nav"><a href="/">← Quick ads (5–10 s)</a></p>
 

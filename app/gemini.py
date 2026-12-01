@@ -18,6 +18,21 @@ NOT_PAID_MSG = ("Gemini is switched off: GEMINI_PAID_TIER=yes is not set. Turn o
                 "GEMINI_PAID_TIER=yes in .env and recreate the container.")
 
 
+PAUSED_MSG = ("AI writing is paused: the paid Gemini plan is not switched on yet. Quick ads still work with "
+              "basic text; new storyboards and new shot ideas are unavailable until it is.")
+
+
+def needed():
+    """True if any configured provider uses Gemini."""
+    return "gemini" in (os.environ.get("LLM_PROVIDER", ""), os.environ.get("IMAGE_PROVIDER", ""),
+                        os.environ.get("DIRECTOR_PROVIDER", "gemini"))
+
+
+def paused():
+    """True if the app is set up for Gemini but the paid tier is not confirmed."""
+    return needed() and not PAID_TIER
+
+
 def client():
     """A Gemini client, or an error if the paid tier is not confirmed. Keep a reference to it while calling,
     or the connection closes mid-request."""

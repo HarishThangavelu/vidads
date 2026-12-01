@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from PIL import Image
 from pydantic import BaseModel
 
-from . import db, director, editor, pipeline, templates, workqueue
+from . import db, director, editor, gemini, pipeline, templates, workqueue
 from .auth import auth, current_client
 
 MAX_STORYBOARDS_PER_DAY = int(os.environ.get("MAX_STORYBOARDS_PER_DAY", "30"))  # director calls per day
@@ -56,6 +56,12 @@ def _check_render_limit():
     if db.count_usage_today(("render",)) >= MAX_STORY_RENDERS_PER_DAY:
         raise HTTPException(429, f"Daily limit of {MAX_STORY_RENDERS_PER_DAY} story videos reached (cost guard). "
                                  "Try again tomorrow.")
+
+
+def _check_ai():
+    """The director needs Gemini: say so clearly instead of failing later."""
+    if director.DIRECTOR_PROVIDER == "gemini" and not gemini.PAID_TIER:
+        raise HTTPException(503, gemini.PAUSED_MSG)
 
 
 def _check_limit():
@@ -127,6 +133,7 @@ async def create_storyboard(
     photo: list[UploadFile] | None = File(None),
     client=Depends(current_client),
 ):
+    _check_ai()
     _check_limit()
     if total_s not in director.LENGTHS:
         raise HTTPException(400, "Length must be 15, 30 or 45 seconds.")
@@ -403,6 +410,7 @@ def rethink(sb_id: int, shot_id: int, body: Rethink, client=Depends(current_clie
     """A new idea for one shot (one LLM call, runs in this request's thread, not in the render queue)."""
     sb = _editable(sb_id, client)
     _shot(sb_id, shot_id, client)
+    _check_ai()
     _check_limit()
     shots = _shots(sb_id, client)
     idx = next(i for i, s in enumerate(shots) if s["id"] == shot_id)

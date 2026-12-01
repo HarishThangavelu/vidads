@@ -11,7 +11,7 @@ from pydantic import BaseModel
 
 import shutil
 
-from . import brandkit, db, pipeline, stories, workqueue
+from . import brandkit, db, gemini, pipeline, stories, workqueue
 from .auth import auth
 
 NUM_VARIANTS = int(os.environ.get("NUM_VARIANTS", "3"))
@@ -162,6 +162,9 @@ def run_job(job_id):
                 raise
             print(f"[planner fallback] {type(e).__name__}: {str(e)[:200]}", flush=True)
             plans = pipeline.fallback_plans(job["words"], job["lang"], NUM_VARIANTS)
+            db.run("UPDATE jobs SET notice=? WHERE id=?",
+                   ("Basic text used: AI writing is paused (the paid Gemini plan is not switched on yet)."
+                    if gemini.paused() else "Basic text used: the AI text writer was not reachable.", job_id))
 
         if pipeline.VIDEO_PROVIDER == "template" or _job_clip(job_id):
             plans = pipeline.assign_templates(plans, NUM_VARIANTS, f'{job["words"]} {job.get("badge") or ""}')
@@ -424,6 +427,12 @@ def get_brand(brand: str, user=Depends(auth)):
 def put_brand(brand: str, body: Notes, user=Depends(auth)):
     db.set_brand_notes(brand.strip().lower(), body.notes[:1000])
     return {"ok": True}
+
+
+@app.get("/api/status")
+def app_status(user=Depends(auth)):
+    """Shown as a banner on every page while AI writing is paused."""
+    return {"ai_paused": gemini.paused(), "message": gemini.PAUSED_MSG if gemini.paused() else ""}
 
 
 @app.get("/healthz")

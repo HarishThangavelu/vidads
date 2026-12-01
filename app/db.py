@@ -110,6 +110,8 @@ def init():
             c.execute("ALTER TABLE jobs ADD COLUMN kit_id TEXT")      # product page used for this job
         if "badge" not in jcols:
             c.execute("ALTER TABLE jobs ADD COLUMN badge TEXT")       # price/discount badge typed by the user
+        if "notice" not in jcols:
+            c.execute("ALTER TABLE jobs ADD COLUMN notice TEXT")      # shown to the user, e.g. "basic text used"
         scols = {r["name"] for r in c.execute("PRAGMA table_info(storyboards)").fetchall()}
         for col, decl in (("video_path", "TEXT"), ("square_path", "TEXT"),          # v2 Day 2: finished video
                           ("want_square", "INTEGER NOT NULL DEFAULT 0"), ("progress", "TEXT")):
